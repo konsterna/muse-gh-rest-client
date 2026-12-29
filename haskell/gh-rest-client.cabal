@@ -1,6 +1,6 @@
 cabal-version: 3.0
 name: gh-rest-client
-version: 1.0.0
+version: 0.1.0
 synopsis: GitHub REST API client for the custom.gh-rest connector (per-repo fine-grained PATs via Secure Vault surrogates)
 license: MIT
 build-type: Simple
