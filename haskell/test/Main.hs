@@ -1,0 +1,562 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- Test suite for the gh-rest-client (custom.gh-rest connector).
+-- Written BEFORE the implementation (strict TDD): the first run must
+-- fail because the GhRest.* modules do not exist yet.
+--
+-- No test touches the network or a real credential: pure-core tests
+-- plus client orchestration over a scripted fake transport.
+
+module Main (main) where
+
+import Control.Monad (forM_, unless)
+import Data.Aeson (Value (..), eitherDecodeStrict, object, (.=))
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KM
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Vector as V
+import System.Exit (exitFailure)
+
+import GhRest.Client
+  ( HttpSend,
+    ResolvedFile (..),
+    closePull,
+    createBranch,
+    createIssue,
+    createPull,
+    deleteBranch,
+    getFileBytes,
+    getRepo,
+    listRuns,
+    pushFiles,
+    runJson,
+  )
+import GhRest.Core
+  ( IssueDraft (..),
+    ListState (..),
+    Method (..),
+    PullDraft (..),
+    RefSource (..),
+    RequestSpec (..),
+    TreeEntry (..),
+    apiBase,
+    branchRefRequest,
+    closePullRequest,
+    createBlobRequest,
+    createCommitRequest,
+    createIssueRequest,
+    createPullRequest,
+    createRefRequest,
+    createTreeRequest,
+    decodeContentsResponse,
+    deleteRefRequest,
+    fileContentsRequest,
+    listIssuesRequest,
+    listPullsRequest,
+    listRunsRequest,
+    parseCommitTreeSha,
+    parseCreatedNumber,
+    parseIssueDraft,
+    parseListState,
+    parseManifest,
+    ManifestEntry (..),
+    parseObjectSha,
+    parsePullDraft,
+    parseRefSource,
+    renderMethod,
+    repoRequest,
+    resolveRefRequest,
+    updateRefRequest,
+    withBearerAuth,
+  )
+import GhRest.Credential
+  ( Placement (..),
+    SurrogateEntry (..),
+    authdRequest,
+    bearerAuthorization,
+    parseAuthdResponse,
+    parseSurrogateResponse,
+  )
+import GhRest.Error (ClientError (..))
+import GhRest.Registry
+  ( Registry,
+    RepoRef,
+    TokenEntry (..),
+    lookupToken,
+    registryTokens,
+    mkRepoRef,
+    parseRegistry,
+    repoName,
+    repoOwner,
+    unRepoRef,
+  )
+
+-- ---------------------------------------------------------------------------
+-- Tiny test harness
+
+data Outcome = Pass | Fail String
+
+type TestCase = (String, IO Outcome)
+
+ok :: String -> Bool -> TestCase
+ok name cond = (name, pure (if cond then Pass else Fail "assertion was false"))
+
+eq :: (Eq a, Show a) => String -> a -> a -> TestCase
+eq name expected actual =
+  ( name,
+    pure
+      ( if expected == actual
+          then Pass
+          else Fail ("expected " ++ show expected ++ " but got " ++ show actual)
+      )
+  )
+
+isLeft :: String -> Either ClientError a -> TestCase
+isLeft name value = (name, pure (case value of Left _ -> Pass; Right _ -> Fail "expected Left"))
+
+jsonValue :: ByteString -> Value
+jsonValue raw = case eitherDecodeStrict raw of
+  Right value -> value
+  Left err -> error ("fixture did not parse: " ++ err)
+
+field :: Text -> Value -> Maybe Value
+field key value = case value of
+  Object o -> KM.lookup (Key.fromText key) o
+  _ -> Nothing
+
+bodyJson :: RequestSpec -> Value
+bodyJson spec = jsonValue (reqBody spec)
+
+kvadrat :: Either ClientError GhRest.Registry.RepoRef
+kvadrat = mkRepoRef "konsterna/kvadrat"
+
+withRepo :: (GhRest.Registry.RepoRef -> TestCase) -> String -> TestCase
+withRepo f name = case kvadrat of
+  Right r -> f r
+  Left err -> (name, pure (Fail ("fixture repo failed: " ++ show err)))
+
+-- ---------------------------------------------------------------------------
+-- Registry fixtures
+
+registryJson :: ByteString
+registryJson =
+  "{\"version\":1,\"owner\":\"konsterna\",\"tokens\":[\
+  \{\"repo\":\"konsterna/kvadrat\",\"token_name\":\"muse-kvadrat\",\"vault_provider\":\"custom.gh-rest-kvadrat\",\"status\":\"verified\",\"issued\":\"2026-12-30\",\"expires\":\"2027-03-30\"},\
+  \{\"repo\":\"konsterna/stroke\",\"token_name\":\"muse-stroke\",\"vault_provider\":\"custom.gh-rest-stroke\",\"status\":\"pending\",\"issued\":null,\"expires\":null}]}"
+
+-- ---------------------------------------------------------------------------
+-- Tests
+
+tests :: [TestCase]
+tests =
+  [ -- RepoRef parsing (Parse, Don't Validate)
+    withRepo (\r -> eq "repoRef owner" "konsterna" (repoOwner r)) "repoRef owner",
+    withRepo (\r -> eq "repoRef name" "kvadrat" (repoName r)) "repoRef name",
+    withRepo (\r -> eq "repoRef roundtrip" "konsterna/kvadrat" (unRepoRef r)) "repoRef roundtrip",
+    isLeft "repoRef rejects missing slash" (mkRepoRef "kvadrat"),
+    isLeft "repoRef rejects extra slash" (mkRepoRef "a/b/c"),
+    isLeft "repoRef rejects empty owner" (mkRepoRef "/kvadrat"),
+    isLeft "repoRef rejects empty name" (mkRepoRef "konsterna/"),
+    isLeft "repoRef rejects spaces" (mkRepoRef "konsterna/kva drat"),
+    -- Registry
+    eq "registry parses token count" (Right 2) (fmap (length . regTokensForTest) (parseRegistry registryJson)),
+    withRepo
+      ( \r ->
+          eq
+            "registry lookup verified"
+            (Right "custom.gh-rest-kvadrat")
+            (fmap teVaultProvider (parseRegistry registryJson >>= \reg -> lookupToken reg r))
+      )
+      "registry lookup verified",
+    eq
+      "registry lookup unknown repo refused"
+      True
+      ( case (parseRegistry registryJson, mkRepoRef "konsterna/nope") of
+          (Right reg, Right r) -> case lookupToken reg r of Left (RegistryProblem _) -> True; _ -> False
+          _ -> False
+      ),
+    eq
+      "registry lookup unverified refused"
+      True
+      ( case (parseRegistry registryJson, mkRepoRef "konsterna/stroke") of
+          (Right reg, Right r) -> case lookupToken reg r of Left (RegistryProblem _) -> True; _ -> False
+          _ -> False
+      ),
+    isLeft "registry rejects malformed JSON" (parseRegistry "{not json"),
+    isLeft "registry rejects missing tokens field" (parseRegistry "{\"version\":1}"),
+    -- Core: basic requests
+    eq "api base" "https://api.github.com" apiBase,
+    withRepo (\r -> eq "repo request" (Get, "https://api.github.com/repos/konsterna/kvadrat") (reqMethod (repoRequest r), reqUrl (repoRequest r))) "repo request",
+    withRepo (\r -> eq "get-file url" "https://api.github.com/repos/konsterna/kvadrat/contents/docs/a.md" (reqUrl (fileContentsRequest r "docs/a.md" Nothing))) "get-file url",
+    withRepo (\r -> eq "get-file url with ref" "https://api.github.com/repos/konsterna/kvadrat/contents/docs/a.md?ref=dev" (reqUrl (fileContentsRequest r "docs/a.md" (Just "dev")))) "get-file url with ref",
+    withRepo (\r -> eq "list-issues default url" "https://api.github.com/repos/konsterna/kvadrat/issues?state=open&per_page=100" (reqUrl (listIssuesRequest r StateOpen))) "list-issues url",
+    withRepo (\r -> eq "list-issues all url" "https://api.github.com/repos/konsterna/kvadrat/issues?state=all&per_page=100" (reqUrl (listIssuesRequest r StateAll))) "list-issues all url",
+    eq "parseListState open" (Right StateOpen) (parseListState "open"),
+    eq "parseListState closed" (Right StateClosed) (parseListState "closed"),
+    isLeft "parseListState rejects bogus" (parseListState "bogus"),
+    withRepo (\r -> eq "list-pulls url" "https://api.github.com/repos/konsterna/kvadrat/pulls?state=open&per_page=100" (reqUrl (listPullsRequest r StateOpen))) "list-pulls url",
+    withRepo (\r -> eq "list-runs url" "https://api.github.com/repos/konsterna/kvadrat/actions/runs?per_page=30" (reqUrl (listRunsRequest r))) "list-runs url",
+    -- Issue / pull drafts
+    eq
+      "issue draft parses"
+      (Right ("Bug", Just "details"))
+      (fmap (\d -> (GhRest.Core.issueTitle d, GhRest.Core.issueBody d)) (parseIssueDraft (jsonValue "{\"title\":\"Bug\",\"body\":\"details\"}"))),
+    eq
+      "issue draft body optional"
+      (Right ("Bug", Nothing))
+      (fmap (\d -> (GhRest.Core.issueTitle d, GhRest.Core.issueBody d)) (parseIssueDraft (jsonValue "{\"title\":\"Bug\"}"))),
+    isLeft "issue draft requires title" (parseIssueDraft (jsonValue "{\"body\":\"x\"}")),
+    isLeft "issue draft rejects empty title" (parseIssueDraft (jsonValue "{\"title\":\"\"}")),
+    withRepo
+      ( \r -> case parseIssueDraft (jsonValue "{\"title\":\"Bug\",\"body\":\"details\"}") of
+          Right d ->
+            eq
+              "create-issue request"
+              (Post, "https://api.github.com/repos/konsterna/kvadrat/issues", Just (String "Bug"))
+              ( let spec = createIssueRequest r d
+                 in (reqMethod spec, reqUrl spec, field "title" (bodyJson spec))
+              )
+          Left err -> ("create-issue request", pure (Fail (show err)))
+      )
+      "create-issue request",
+    eq
+      "pull draft parses"
+      (Right (PullDraft "T" "feat" "main" Nothing))
+      (parsePullDraft (jsonValue "{\"title\":\"T\",\"head\":\"feat\",\"base\":\"main\"}")),
+    isLeft "pull draft requires head" (parsePullDraft (jsonValue "{\"title\":\"T\",\"base\":\"main\"}")),
+    withRepo
+      ( \r -> case parsePullDraft (jsonValue "{\"title\":\"T\",\"head\":\"feat\",\"base\":\"main\",\"body\":\"B\"}") of
+          Right d ->
+            eq
+              "create-pull request"
+              (Post, "https://api.github.com/repos/konsterna/kvadrat/pulls", Just (String "feat"))
+              ( let spec = createPullRequest r d
+                 in (reqMethod spec, reqUrl spec, field "head" (bodyJson spec))
+              )
+          Left err -> ("create-pull request", pure (Fail (show err)))
+      )
+      "create-pull request",
+    -- Refs and branches
+    eq "ref source sha" (FromSha "0123456789abcdef0123456789abcdef01234567") (parseRefSource "0123456789abcdef0123456789abcdef01234567"),
+    eq "ref source branch" (FromBranch "main") (parseRefSource "main"),
+    withRepo (\r -> eq "resolve ref url" "https://api.github.com/repos/konsterna/kvadrat/git/ref/heads/main" (reqUrl (resolveRefRequest r "main"))) "resolve ref url",
+    withRepo (\r -> eq "branch ref url" "https://api.github.com/repos/konsterna/kvadrat/git/ref/heads/dev" (reqUrl (branchRefRequest r "dev"))) "branch ref url",
+    withRepo
+      ( \r ->
+          eq
+            "create-ref request"
+            (Post, Just (String "refs/heads/muse-x"), Just (String "abc123"))
+            ( let spec = createRefRequest r "muse-x" "abc123"
+               in (reqMethod spec, field "ref" (bodyJson spec), field "sha" (bodyJson spec))
+            )
+      )
+      "create-ref request",
+    withRepo
+      ( \r ->
+          eq
+            "delete-ref request"
+            (Delete, "https://api.github.com/repos/konsterna/kvadrat/git/refs/heads/muse-x")
+            (reqMethod (deleteRefRequest r "muse-x"), reqUrl (deleteRefRequest r "muse-x"))
+      )
+      "delete-ref request",
+    withRepo
+      ( \r ->
+          eq
+            "close-pull request"
+            (Patch, "https://api.github.com/repos/konsterna/kvadrat/pulls/7", Just (String "closed"))
+            ( let spec = closePullRequest r 7
+               in (reqMethod spec, reqUrl spec, field "state" (bodyJson spec))
+            )
+      )
+      "close-pull request",
+    eq "renderMethod" ("GET", "POST", "PATCH", "DELETE") (renderMethod Get, renderMethod Post, renderMethod Patch, renderMethod Delete),
+    -- Git Data API building blocks
+    withRepo
+      ( \r ->
+          eq
+            "blob request encodes base64"
+            (Just (String "base64"), Just (String "aGVsbG8="))
+            ( let spec = createBlobRequest r "hello"
+               in (field "encoding" (bodyJson spec), field "content" (bodyJson spec))
+            )
+      )
+      "blob request",
+    withRepo
+      ( \r ->
+          eq
+            "tree request entries"
+            ( Just (String "basetree"),
+              Just
+                ( Array
+                    ( V.fromList
+                        [ object ["path" .= ("a.md" :: Text), "mode" .= ("100644" :: Text), "type" .= ("blob" :: Text), "sha" .= ("blob1" :: Text)],
+                          object ["path" .= ("gone.md" :: Text), "mode" .= ("100644" :: Text), "type" .= ("blob" :: Text), "sha" .= Null]
+                        ]
+                    )
+                )
+            )
+            ( let spec = createTreeRequest r "basetree" [AddEntry "a.md" "blob1", DeleteEntry "gone.md"]
+               in (field "base_tree" (bodyJson spec), field "tree" (bodyJson spec))
+            )
+      )
+      "tree request",
+    withRepo
+      ( \r ->
+          eq
+            "commit request"
+            (Just (String "msg"), Just (String "tree1"), Just (Array (V.fromList [String "parent1"])))
+            ( let spec = createCommitRequest r "msg" "tree1" "parent1"
+               in (field "message" (bodyJson spec), field "tree" (bodyJson spec), field "parents" (bodyJson spec))
+            )
+      )
+      "commit request",
+    withRepo
+      ( \r ->
+          eq
+            "update-ref request non-force"
+            (Just (String "commit1"), Just (Bool False))
+            ( let spec = updateRefRequest r "dev" "commit1"
+               in (field "sha" (bodyJson spec), field "force" (bodyJson spec))
+            )
+      )
+      "update-ref request",
+    -- Response parsers
+    eq "parse object sha" (Right "deadbeef") (parseObjectSha "{\"object\":{\"sha\":\"deadbeef\"}}"),
+    isLeft "parse object sha missing" (parseObjectSha "{\"object\":{}}"),
+    eq "parse commit tree sha" (Right "tree9") (parseCommitTreeSha "{\"sha\":\"c1\",\"tree\":{\"sha\":\"tree9\"}}"),
+    eq "parse created number" (Right 42) (parseCreatedNumber "{\"number\":42}"),
+    eq "decode contents response" (Right "hello") (decodeContentsResponse "{\"encoding\":\"base64\",\"content\":\"aGVs\\nbG8=\"}"),
+    isLeft "decode contents rejects non-base64" (decodeContentsResponse "{\"encoding\":\"none\",\"content\":\"x\"}"),
+    -- Manifest
+    eq
+      "manifest parses"
+      (Right [AddFileEntry "a.md" "local/a.md", DeleteFileEntry "gone.md"])
+      (parseManifest "[{\"path\":\"a.md\",\"contentFile\":\"local/a.md\"},{\"path\":\"gone.md\",\"delete\":true}]"),
+    isLeft "manifest rejects entry without path" (parseManifest "[{\"contentFile\":\"x\"}]"),
+    isLeft "manifest rejects empty list" (parseManifest "[]"),
+    -- Auth header
+    withRepo
+      ( \r ->
+          eq
+            "bearer auth header added"
+            [("Authorization", "Bearer hsurr:test"), ("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28"), ("User-Agent", "gh-rest-client")]
+            (reqHeaders (withBearerAuth "hsurr:test" (repoRequest r)))
+      )
+      "bearer auth header",
+    -- Credential module (adapted from Garmin)
+    eq
+      "surrogate response parses bearer"
+      (Right (SurrogateEntry "hsurr:abc" BearerHeader))
+      (parseSurrogateResponse "custom.gh-rest-kvadrat" "{\"credentials\":[{\"name\":\"access_token\",\"surrogate\":\"hsurr:abc\",\"placement\":\"bearer_header\"}]}"),
+    isLeft
+      "surrogate response rejects other credential name"
+      (parseSurrogateResponse "custom.gh-rest-kvadrat" "{\"credentials\":[{\"name\":\"other\",\"surrogate\":\"hsurr:abc\",\"placement\":\"bearer_header\"}]}"),
+    isLeft
+      "surrogate response rejects non-surrogate"
+      (parseSurrogateResponse "custom.gh-rest-kvadrat" "{\"credentials\":[{\"name\":\"access_token\",\"surrogate\":\"real-token\",\"placement\":\"bearer_header\"}]}"),
+    eq
+      "bearer authorization from entry"
+      (Right ("Authorization", "Bearer hsurr:abc"))
+      (bearerAuthorization (SurrogateEntry "hsurr:abc" BearerHeader)),
+    isLeft
+      "bearer authorization rejects custom header placement"
+      (bearerAuthorization (SurrogateEntry "hsurr:abc" (CustomHeader "X-Key"))),
+    ok
+      "authd request shape"
+      ( BS.isPrefixOf "POST /v1/credentials/surrogate HTTP/1.1\r\n" (authdRequest "custom.gh-rest-kvadrat")
+          && BS.isInfixOf "\"name\":\"custom.gh-rest-kvadrat\"" (authdRequest "custom.gh-rest-kvadrat")
+      ),
+    eq
+      "authd response parses body"
+      (Right "{}")
+      (parseAuthdResponse "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}"),
+    eq
+      "authd response non-200 is error"
+      True
+      (case parseAuthdResponse "HTTP/1.1 403 Forbidden\r\n\r\nnope" of Left (CredentialProblem _) -> True; _ -> False)
+  ]
+
+-- Registry accessor used by tests (kept tiny; Registry fields are the API)
+regTokensForTest :: Registry -> [TokenEntry]
+regTokensForTest = GhRest.Registry.registryTokens
+
+-- ---------------------------------------------------------------------------
+-- Client orchestration tests over a fake transport
+
+fakeTransport :: IORef [RequestSpec] -> (RequestSpec -> (Int, ByteString)) -> HttpSend
+fakeTransport record respond spec = do
+  modifyIORef' record (++ [spec])
+  let (status, body) = respond spec
+  pure (Right (status, body))
+
+clientTests :: IO [TestCase]
+clientTests = do
+  record <- newIORef []
+  let respond spec
+        | "/git/ref/heads/" `T.isInfixOf` reqUrl spec = (200, "{\"object\":{\"sha\":\"parent1\"}}")
+        | "/git/commits/" `T.isInfixOf` reqUrl spec = (200, "{\"sha\":\"parent1\",\"tree\":{\"sha\":\"basetree\"}}")
+        | "/git/blobs" `T.isInfixOf` reqUrl spec = (201, "{\"sha\":\"blob1\"}")
+        | "/git/trees" `T.isInfixOf` reqUrl spec = (201, "{\"sha\":\"newtree\"}")
+        | "/git/commits" `T.isInfixOf` reqUrl spec = (201, "{\"sha\":\"newcommit\"}")
+        | "/git/refs/heads/" `T.isInfixOf` reqUrl spec = (200, "{\"ref\":\"refs/heads/dev\"}")
+        | otherwise = (404, "{\"message\":\"unexpected\"}")
+      send = fakeTransport record respond
+  pure
+    [ ( "push-files orchestration",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            result <- pushFiles send "hsurr:test" r "dev" "msg" [GhRest.Client.ResolvedFile "a.md" "hello"] ["gone.md"]
+            reqs <- readIORef record
+            pure $ case result of
+              Left err -> Fail ("push failed: " ++ show err)
+              Right value ->
+                let urls = map reqUrl reqs
+                    methods = map reqMethod reqs
+                 in if length reqs == 6
+                      && methods == [Get, Get, Post, Post, Post, Patch]
+                      && field "commit" value == Just (String "newcommit")
+                      then Pass
+                      else Fail ("unexpected call sequence: " ++ show (zip methods urls))
+      ),
+      ( "push-files stops on first failure",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let failing _ = pure (Right (500, "{\"message\":\"boom\"}"))
+            result <- pushFiles failing "hsurr:test" r "dev" "msg" [GhRest.Client.ResolvedFile "a.md" "hello"] []
+            pure $ case result of
+              Left (HttpProblem 500 _) -> Pass
+              other -> Fail ("expected HttpProblem 500, got " ++ show other)
+      ),
+      ( "runJson surfaces HTTP error",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let unauthorized _ = pure (Right (401, "{\"message\":\"Bad credentials\"}"))
+            result <- runJson unauthorized "hsurr:test" (repoRequest r)
+            pure $ case result of
+              Left (HttpProblem 401 _) -> Pass
+              other -> Fail ("expected HttpProblem 401, got " ++ show other)
+      ),
+      ( "getRepo returns parsed JSON",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let respond2 _ = pure (Right (200, "{\"full_name\":\"konsterna/kvadrat\"}"))
+            result <- getRepo respond2 "hsurr:test" r
+            pure $ case result of
+              Right value | field "full_name" value == Just (String "konsterna/kvadrat") -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "createBranch from sha posts ref directly",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec2 <- newIORef []
+            let send2 = fakeTransport rec2 (\spec -> if "/git/refs" `T.isInfixOf` reqUrl spec then (201, "{\"ref\":\"refs/heads/x\"}") else (404, "{}"))
+            result <- createBranch send2 "hsurr:test" r "x" (FromSha "0123456789abcdef0123456789abcdef01234567")
+            reqs <- readIORef rec2
+            pure $ case (result, reqs) of
+              (Right _, [one]) | reqMethod one == Post -> Pass
+              other -> Fail ("unexpected: " ++ show (fmap (const ()) result, map reqUrl reqs) ++ show other)
+      ),
+      ( "createBranch from branch resolves first",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec3 <- newIORef []
+            let send3 = fakeTransport rec3 (\spec -> if "/git/ref/" `T.isInfixOf` reqUrl spec then (200, "{\"object\":{\"sha\":\"sha9\"}}") else (201, "{\"ref\":\"refs/heads/y\"}"))
+            result <- createBranch send3 "hsurr:test" r "y" (FromBranch "main")
+            reqs <- readIORef rec3
+            pure $ case (result, reqs) of
+              (Right _, [getReq, postReq]) | reqMethod getReq == Get && reqMethod postReq == Post -> Pass
+              other -> Fail ("unexpected sequence: " ++ show (map reqUrl reqs) ++ " / " ++ show other)
+      ),
+      ( "getFileBytes decodes content",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let send4 _ = pure (Right (200, "{\"encoding\":\"base64\",\"content\":\"aGVsbG8=\"}"))
+            result <- getFileBytes send4 "hsurr:test" r "a.md" Nothing
+            pure $ case result of
+              Right bytes | bytes == "hello" -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "deleteBranch uses DELETE",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec5 <- newIORef []
+            let send5 = fakeTransport rec5 (\_ -> (204, ""))
+            result <- deleteBranch send5 "hsurr:test" r "muse-x"
+            reqs <- readIORef rec5
+            pure $ case (result, reqs) of
+              (Right _, [one]) | reqMethod one == Delete -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "closePull patches state",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let send6 _ = pure (Right (200, "{\"number\":7,\"state\":\"closed\"}"))
+            result <- closePull send6 "hsurr:test" r 7
+            pure $ case result of
+              Right value | field "state" value == Just (String "closed") -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "createIssue returns number",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let send7 _ = pure (Right (201, "{\"number\":5}"))
+            result <- createIssue send7 "hsurr:test" r (GhRest.Core.IssueDraft "T" Nothing)
+            pure $ case result of
+              Right value | field "number" value == Just (Number 5) -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "createPull returns number",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let send8 _ = pure (Right (201, "{\"number\":9}"))
+            result <- createPull send8 "hsurr:test" r (PullDraft "T" "feat" "main" Nothing)
+            pure $ case result of
+              Right value | field "number" value == Just (Number 9) -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "listRuns returns workflow_runs",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let send9 _ = pure (Right (200, "{\"total_count\":0,\"workflow_runs\":[]}"))
+            result <- listRuns send9 "hsurr:test" r
+            pure $ case result of
+              Right value | field "total_count" value == Just (Number 0) -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      )
+    ]
+
+-- ---------------------------------------------------------------------------
+
+main :: IO ()
+main = do
+  dynamic <- clientTests
+  let allTests = tests ++ dynamic
+  results <- mapM runTest allTests
+  let failures = [name | (name, Just _) <- results]
+  forM_ results $ \(name, failure) -> case failure of
+    Nothing -> putStrLn ("PASS " ++ name)
+    Just msg -> putStrLn ("FAIL " ++ name ++ ": " ++ msg)
+  putStrLn (show (length allTests - length failures) ++ "/" ++ show (length allTests) ++ " tests passed")
+  unless (null failures) exitFailure
+  where
+    runTest (name, action) = do
+      outcome <- action
+      pure $ case outcome of
+        Pass -> (name, Nothing)
+        Fail msg -> (name, Just msg)

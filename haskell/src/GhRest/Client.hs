@@ -1,0 +1,248 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Client orchestration: pure request builders from "GhRest.Core"
+-- executed over an injected 'HttpSend' transport. The transport is a
+-- parameter everywhere, so tests drive the whole client over a
+-- scripted fake.
+--
+-- The second argument of every operation is the vault surrogate for
+-- the repository's own token (see "GhRest.Credential"); callers
+-- resolve it from the registry entry for exactly that repository.
+module GhRest.Client
+  ( HttpSend,
+    runRaw,
+    runJson,
+    getRepo,
+    getFileBytes,
+    listIssues,
+    createIssue,
+    listPulls,
+    createPull,
+    listRuns,
+    createBranch,
+    deleteBranch,
+    closePull,
+    ResolvedFile (..),
+    pushFiles,
+  )
+where
+
+import Data.Aeson (Value (..), eitherDecodeStrict, object, (.=))
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
+
+import GhRest.Core
+  ( IssueDraft,
+    ListState,
+    PullDraft,
+    RefSource (..),
+    RequestSpec (..),
+    TreeEntry (..),
+    branchRefRequest,
+    closePullRequest,
+    commitRequest,
+    createBlobRequest,
+    createCommitRequest,
+    createIssueRequest,
+    createPullRequest,
+    createRefRequest,
+    createTreeRequest,
+    decodeContentsResponse,
+    deleteRefRequest,
+    fileContentsRequest,
+    listIssuesRequest,
+    listPullsRequest,
+    listRunsRequest,
+    parseCommitTreeSha,
+    parseCreatedSha,
+    parseObjectSha,
+    repoRequest,
+    resolveRefRequest,
+    updateRefRequest,
+    withBearerAuth,
+  )
+import GhRest.Error (ClientError (..))
+import GhRest.Registry (RepoRef)
+
+-- | One HTTP exchange: request in, (status, body) out, or a
+-- transport-level error. Implemented by "GhRest.Transport" live and
+-- by fakes in tests.
+type HttpSend = RequestSpec -> IO (Either ClientError (Int, ByteString))
+
+-- ---------------------------------------------------------------------------
+-- Execution primitives
+
+-- | Send a request with the Bearer surrogate attached. A non-2xx
+-- status becomes an 'HttpProblem' carrying an excerpt of GitHub's
+-- error body (GitHub error bodies never echo credentials).
+runRaw :: HttpSend -> Text -> RequestSpec -> IO (Either ClientError ByteString)
+runRaw send surrogate spec = do
+  result <- send (withBearerAuth surrogate spec)
+  pure $ case result of
+    Left err -> Left err
+    Right (status, body)
+      | status >= 200 && status < 300 -> Right body
+      | otherwise ->
+          Left
+            ( HttpProblem
+                status
+                (T.strip (TE.decodeUtf8With lenientDecode (BS.take 500 body)))
+            )
+
+-- | 'runRaw' plus JSON decoding of the response body. An empty body
+-- (e.g. a 204) decodes to an empty object.
+runJson :: HttpSend -> Text -> RequestSpec -> IO (Either ClientError Value)
+runJson send surrogate spec = do
+  result <- runRaw send surrogate spec
+  pure $ case result of
+    Left err -> Left err
+    Right body
+      | BS.null (BS.filter (not . isSpaceByte) body) -> Right (Object mempty)
+      | otherwise -> case eitherDecodeStrict body of
+          Left _ -> Left (ParseProblem "response body was not JSON")
+          Right value -> Right value
+  where
+    isSpaceByte w = w == 32 || w == 10 || w == 13 || w == 9
+
+-- ---------------------------------------------------------------------------
+-- Simple operations
+
+getRepo :: HttpSend -> Text -> RepoRef -> IO (Either ClientError Value)
+getRepo send surrogate ref = runJson send surrogate (repoRequest ref)
+
+getFileBytes :: HttpSend -> Text -> RepoRef -> Text -> Maybe Text -> IO (Either ClientError ByteString)
+getFileBytes send surrogate ref path maybeRef = do
+  result <- runRaw send surrogate (fileContentsRequest ref path maybeRef)
+  pure (result >>= decodeContentsResponse)
+
+listIssues :: HttpSend -> Text -> RepoRef -> ListState -> IO (Either ClientError Value)
+listIssues send surrogate ref state = runJson send surrogate (listIssuesRequest ref state)
+
+createIssue :: HttpSend -> Text -> RepoRef -> IssueDraft -> IO (Either ClientError Value)
+createIssue send surrogate ref draft = runJson send surrogate (createIssueRequest ref draft)
+
+listPulls :: HttpSend -> Text -> RepoRef -> ListState -> IO (Either ClientError Value)
+listPulls send surrogate ref state = runJson send surrogate (listPullsRequest ref state)
+
+createPull :: HttpSend -> Text -> RepoRef -> PullDraft -> IO (Either ClientError Value)
+createPull send surrogate ref draft = runJson send surrogate (createPullRequest ref draft)
+
+listRuns :: HttpSend -> Text -> RepoRef -> IO (Either ClientError Value)
+listRuns send surrogate ref = runJson send surrogate (listRunsRequest ref)
+
+closePull :: HttpSend -> Text -> RepoRef -> Int -> IO (Either ClientError Value)
+closePull send surrogate ref number = runJson send surrogate (closePullRequest ref number)
+
+deleteBranch :: HttpSend -> Text -> RepoRef -> Text -> IO (Either ClientError Value)
+deleteBranch send surrogate ref branch = do
+  result <- runJson send surrogate (deleteRefRequest ref branch)
+  pure $ case result of
+    Left err -> Left err
+    Right _ -> Right (object ["deleted_branch" .= branch])
+
+-- ---------------------------------------------------------------------------
+-- Branch creation
+
+createBranch :: HttpSend -> Text -> RepoRef -> Text -> RefSource -> IO (Either ClientError Value)
+createBranch send surrogate ref branch source = do
+  resolved <- case source of
+    FromSha sha -> pure (Right sha)
+    FromBranch from -> do
+      body <- runRaw send surrogate (resolveRefRequest ref from)
+      pure (body >>= parseObjectSha)
+  case resolved of
+    Left err -> pure (Left err)
+    Right sha -> runJson send surrogate (createRefRequest ref branch sha)
+
+-- ---------------------------------------------------------------------------
+-- push-files: one commit on top of a branch, via the Git Data API.
+--
+--   GET  branch ref        -> head commit SHA
+--   GET  commit            -> base tree SHA
+--   POST blob   (per file) -> blob SHAs
+--   POST tree   (base_tree + entries; a deletion is an entry with
+--                a null sha)
+--   POST commit (tree + parent)
+--   PATCH ref   (non-force update)
+--
+-- Any failure stops the sequence; the ref is only moved by the last
+-- step, so a failed push leaves the branch untouched.
+
+data ResolvedFile = ResolvedFile
+  { rfPath :: Text,
+    rfContent :: ByteString
+  }
+  deriving (Eq, Show)
+
+pushFiles ::
+  HttpSend ->
+  Text ->
+  RepoRef ->
+  -- | branch
+  Text ->
+  -- | commit message
+  Text ->
+  [ResolvedFile] ->
+  -- | paths to delete
+  [Text] ->
+  IO (Either ClientError Value)
+pushFiles send surrogate ref branch message files deletePaths =
+  runEitherIO $ do
+    headBody <- lift (runRaw send surrogate (branchRefRequest ref branch))
+    parentSha <- pureE (parseObjectSha headBody)
+    commitBody <- lift (runRaw send surrogate (commitRequest ref parentSha))
+    baseTree <- pureE (parseCommitTreeSha commitBody)
+    blobShas <- mapM (lift . createBlob) files
+    let entries =
+          zipWith (\file sha -> AddEntry (rfPath file) sha) files blobShas
+            ++ map DeleteEntry deletePaths
+    treeBody <- lift (runRaw send surrogate (createTreeRequest ref baseTree entries))
+    newTree <- pureE (parseCreatedSha treeBody)
+    commitResult <-
+      lift (runRaw send surrogate (createCommitRequest ref message newTree parentSha))
+    newCommit <- pureE (parseCreatedSha commitResult)
+    _ <- lift (runRaw send surrogate (updateRefRequest ref branch newCommit))
+    pure
+      ( object
+          [ "branch" .= branch,
+            "commit" .= newCommit,
+            "tree" .= newTree,
+            "files" .= map rfPath files,
+            "deleted" .= deletePaths
+          ]
+      )
+  where
+    createBlob file = do
+      body <- runRaw send surrogate (createBlobRequest ref (rfContent file))
+      pure (body >>= parseCreatedSha)
+
+-- A tiny Either-over-IO sequencing helper, local to this module.
+newtype EitherIO a = EitherIO {runEitherIO :: IO (Either ClientError a)}
+
+instance Functor EitherIO where
+  fmap f (EitherIO io) = EitherIO (fmap (fmap f) io)
+
+instance Applicative EitherIO where
+  pure value = EitherIO (pure (Right value))
+  EitherIO iof <*> EitherIO ioa = EitherIO $ do
+    ef <- iof
+    case ef of
+      Left err -> pure (Left err)
+      Right f -> fmap (fmap f) ioa
+
+instance Monad EitherIO where
+  EitherIO io >>= f = EitherIO $ do
+    result <- io
+    case result of
+      Left err -> pure (Left err)
+      Right value -> runEitherIO (f value)
+
+lift :: IO (Either ClientError a) -> EitherIO a
+lift = EitherIO
+
+pureE :: Either ClientError a -> EitherIO a
+pureE = EitherIO . pure

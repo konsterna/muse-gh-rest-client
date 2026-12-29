@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "owner": "your-github-owner",
+  "tokens": [
+    {
+      "repo": "your-github-owner/your-repo",
+      "token_name": "muse-your-repo",
+      "vault_provider": "custom.gh-rest-your-repo",
+      "status": "verified",
+      "issued": "2026-01-01",
+      "expires": "2026-04-01"
+    }
+  ]
+}
