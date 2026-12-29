@@ -9,7 +9,7 @@
 
 module Main (main) where
 
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_, unless, void)
 import Data.Aeson (Value (..), eitherDecodeStrict, object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
@@ -154,9 +154,9 @@ registryJson =
 tests :: [TestCase]
 tests =
   [ -- RepoRef parsing (Parse, Don't Validate)
-    withRepo (\r -> eq "repoRef owner" "konsterna" (repoOwner r)) "repoRef owner",
-    withRepo (\r -> eq "repoRef name" "kvadrat" (repoName r)) "repoRef name",
-    withRepo (\r -> eq "repoRef roundtrip" "konsterna/kvadrat" (unRepoRef r)) "repoRef roundtrip",
+    withRepo (eq "repoRef owner" "konsterna" . repoOwner) "repoRef owner",
+    withRepo (eq "repoRef name" "kvadrat" . repoName) "repoRef name",
+    withRepo (eq "repoRef roundtrip" "konsterna/kvadrat" . unRepoRef) "repoRef roundtrip",
     isLeft "repoRef rejects missing slash" (mkRepoRef "kvadrat"),
     isLeft "repoRef rejects extra slash" (mkRepoRef "a/b/c"),
     isLeft "repoRef rejects empty owner" (mkRepoRef "/kvadrat"),
@@ -199,7 +199,7 @@ tests =
     eq "parseListState closed" (Right StateClosed) (parseListState "closed"),
     isLeft "parseListState rejects bogus" (parseListState "bogus"),
     withRepo (\r -> eq "list-pulls url" "https://api.github.com/repos/konsterna/kvadrat/pulls?state=open&per_page=100" (reqUrl (listPullsRequest r StateOpen))) "list-pulls url",
-    withRepo (\r -> eq "list-runs url" "https://api.github.com/repos/konsterna/kvadrat/actions/runs?per_page=30" (reqUrl (listRunsRequest r))) "list-runs url",
+    withRepo (eq "list-runs url" "https://api.github.com/repos/konsterna/kvadrat/actions/runs?per_page=30" . reqUrl . listRunsRequest) "list-runs url",
     -- Issue / pull drafts
     eq
       "issue draft parses"
@@ -340,11 +340,12 @@ tests =
     isLeft "manifest rejects empty list" (parseManifest "[]"),
     -- Auth header
     withRepo
-      ( \r ->
-          eq
-            "bearer auth header added"
-            [("Authorization", "Bearer hsurr:test"), ("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28"), ("User-Agent", "gh-rest-client")]
-            (reqHeaders (withBearerAuth "hsurr:test" (repoRequest r)))
+      ( eq
+          "bearer auth header added"
+          [("Authorization", "Bearer hsurr:test"), ("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28"), ("User-Agent", "gh-rest-client")]
+          . reqHeaders
+          . withBearerAuth "hsurr:test"
+          . repoRequest
       )
       "bearer auth header",
     -- Credential module (adapted from Garmin)
@@ -463,7 +464,7 @@ clientTests = do
             reqs <- readIORef rec2
             pure $ case (result, reqs) of
               (Right _, [one]) | reqMethod one == Post -> Pass
-              other -> Fail ("unexpected: " ++ show (fmap (const ()) result, map reqUrl reqs) ++ show other)
+              other -> Fail ("unexpected: " ++ show (void result, map reqUrl reqs) ++ show other)
       ),
       ( "createBranch from branch resolves first",
         case kvadrat of
@@ -492,7 +493,7 @@ clientTests = do
           Left err -> pure (Fail (show err))
           Right r -> do
             rec5 <- newIORef []
-            let send5 = fakeTransport rec5 (\_ -> (204, ""))
+            let send5 = fakeTransport rec5 (const (204, ""))
             result <- deleteBranch send5 "hsurr:test" r "muse-x"
             reqs <- readIORef rec5
             pure $ case (result, reqs) of
