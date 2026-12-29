@@ -2,6 +2,7 @@
 
 -- | CLI shell for the GitHub REST client (custom.gh-rest connector).
 --
+-- > gh-rest-client --version
 -- > gh-rest-client repo --repo owner/repo
 -- > gh-rest-client get-file --repo owner/repo --path docs/a.md [--ref dev]
 -- > gh-rest-client list-issues --repo owner/repo [--state open|closed|all]
@@ -70,6 +71,8 @@ import GhRest.Registry
     parseRegistry,
   )
 import GhRest.Transport (newHttpSend)
+import GhRest.Version (versionString)
+import qualified Paths_gh_rest_client
 
 -- ---------------------------------------------------------------------------
 -- Commands
@@ -290,12 +293,20 @@ preparePush manifestFile = do
 main :: IO ()
 main = do
   args <- getArgs
-  case parseCommand args of
-    Left problem -> do
-      prog <- getProgName
-      hPutStrLn stderr (prog ++ ": error: " ++ problem)
-      exitWith (ExitFailure 2)
-    Right cmd -> do
+  case args of
+    ("--version" : _) -> putStrLn (versionString Paths_gh_rest_client.version)
+    _ -> dispatch args
+
+-- | Run one of the repository commands. @--version@ is handled in
+-- 'main' before this point, so it never touches the registry, a
+-- credential, or the network.
+dispatch :: [String] -> IO ()
+dispatch args = case parseCommand args of
+  Left problem -> do
+    prog <- getProgName
+    hPutStrLn stderr (prog ++ ": error: " ++ problem)
+    exitWith (ExitFailure 2)
+  Right cmd -> do
       registryResult <- loadRegistry
       case registryResult of
         Left err -> failWith err
