@@ -136,18 +136,18 @@ which is why a single prebuilt binary works across them.
 
 ```bash
 # Download the package and its external checksum file
-gh release download v0.1.0 --repo konsterna/muse-gh-rest-client \
-  --pattern 'muse-gh-rest-client-0.1.0-linux-x86_64*'
+gh release download v0.2.0 --repo konsterna/muse-gh-rest-client \
+  --pattern 'muse-gh-rest-client-0.2.0-linux-x86_64*'
 
 # Verify: release attestation, asset attestation, tarball checksum
-gh release verify v0.1.0 --repo konsterna/muse-gh-rest-client
-gh release verify-asset v0.1.0 muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz \
+gh release verify v0.2.0 --repo konsterna/muse-gh-rest-client
+gh release verify-asset v0.2.0 muse-gh-rest-client-0.2.0-linux-x86_64.tar.gz \
   --repo konsterna/muse-gh-rest-client
-sha256sum -c muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz.sha256
+sha256sum -c muse-gh-rest-client-0.2.0-linux-x86_64.tar.gz.sha256
 
 # Unpack, verify the per-file checksums inside, install the binary
-tar -xzf muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz
-cd muse-gh-rest-client-0.1.0-linux-x86_64
+tar -xzf muse-gh-rest-client-0.2.0-linux-x86_64.tar.gz
+cd muse-gh-rest-client-0.2.0-linux-x86_64
 sha256sum -c SHA256SUMS
 cp gh-rest-client <your connector bin directory>/gh-rest-client
 chmod +x <your connector bin directory>/gh-rest-client
