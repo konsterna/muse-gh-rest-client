@@ -11,10 +11,15 @@ repository it was not issued for.
   (developed against GHC 9.10.3 / cabal 3.16).
 - A GitHub account that owns (or administers) the target
   repositories.
-- A Muse environment with the Secure Vault custom-connector flow
+- An environment running [Muse](https://muse.ai) (Muse is Meta's
+  personal AI agent) with the Secure Vault custom-connector flow
   (`credentials.request_api_access`). The client itself runs
   anywhere the Vault's `authd` surrogate service is reachable from;
   it never sees a real token (see [security.md](security.md)).
+
+> Prefer to have your Muse do the installation? Paste the prompt
+> in [install-with-muse.md](install-with-muse.md) into it instead
+> of following the steps below by hand.
 
 ## 1. Issue a fine-grained PAT (per repository)
 

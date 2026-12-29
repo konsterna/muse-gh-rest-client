@@ -2,7 +2,8 @@
 
 A small Haskell CLI that talks to the GitHub REST API
 (`api.github.com`) with **one fine-grained personal access token per
-repository**, stored in Muse's Secure Vault and used through
+repository**, stored in the Secure Vault of
+[Muse](https://muse.ai) (Meta's personal AI agent) and used through
 short-lived surrogates — built as a custom Muse connector so that
 routine repository work (reading files, pushing commits, opening
 pull requests) does not stop at an approval prompt every time.
@@ -94,6 +95,9 @@ verified.
 
 ## Documentation
 
+- [docs/install-with-muse.md](docs/install-with-muse.md) — let
+  your own Muse install it for you: a ready-to-paste,
+  supply-chain-hardened prompt.
 - [docs/setup.md](docs/setup.md) — full installation: PAT issuance,
   Vault registration, the `tokens.json` registry format, building.
 - [docs/smoke-test.md](docs/smoke-test.md) — the first smoke test,
