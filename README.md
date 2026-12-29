@@ -58,20 +58,20 @@ against GHC 9.10.3, cabal 3.16).
 
 ```bash
 # 1. Download the release package and its checksum file
-#    (https://github.com/konsterna/muse-gh-rest-client/releases/tag/v0.1.0)
-gh release download v0.1.0 --repo konsterna/muse-gh-rest-client \
-  --pattern 'muse-gh-rest-client-0.1.0-linux-x86_64*'
+#    (https://github.com/konsterna/muse-gh-rest-client/releases/tag/v0.2.0)
+gh release download v0.2.0 --repo konsterna/muse-gh-rest-client \
+  --pattern 'muse-gh-rest-client-0.2.0-linux-x86_64*'
 
 # 2. Verify BEFORE unpacking or running anything: the release
 #    attestation, the asset attestation, and the checksums.
-gh release verify v0.1.0 --repo konsterna/muse-gh-rest-client
-gh release verify-asset v0.1.0 muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz \
+gh release verify v0.2.0 --repo konsterna/muse-gh-rest-client
+gh release verify-asset v0.2.0 muse-gh-rest-client-0.2.0-linux-x86_64.tar.gz \
   --repo konsterna/muse-gh-rest-client
-sha256sum -c muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz.sha256
+sha256sum -c muse-gh-rest-client-0.2.0-linux-x86_64.tar.gz.sha256
 
 # 3. Unpack, verify the per-file checksums inside, place the binary
-tar -xzf muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz
-cd muse-gh-rest-client-0.1.0-linux-x86_64
+tar -xzf muse-gh-rest-client-0.2.0-linux-x86_64.tar.gz
+cd muse-gh-rest-client-0.2.0-linux-x86_64
 sha256sum -c SHA256SUMS
 cp gh-rest-client ../bin/gh-rest-client   # or any stable location
 ```
