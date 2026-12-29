@@ -47,21 +47,55 @@ requests, issues, Actions runs — is available over REST.
 
 ## Quickstart
 
-Prerequisites: GHC + cabal via [ghcup](https://www.haskell.org/ghcup/)
-(developed against GHC 9.10.3, cabal 3.16), and a Muse environment
-with the Secure Vault custom-connector flow.
+You need a Muse environment with the Secure Vault custom-connector
+flow. The client itself comes in two forms: a **prebuilt binary**
+(fast path — all Muse VMs share the same Ubuntu 24.04 x86_64
+image, so one build runs on all of them) or a **source build**
+(GHC + cabal via [ghcup](https://www.haskell.org/ghcup/), developed
+against GHC 9.10.3, cabal 3.16).
+
+### Option A — prebuilt binary from the GitHub Release (fast path)
 
 ```bash
-# 1. Build
+# 1. Download the release package and its checksum file
+#    (https://github.com/konsterna/muse-gh-rest-client/releases/tag/v0.1.0)
+gh release download v0.1.0 --repo konsterna/muse-gh-rest-client \
+  --pattern 'muse-gh-rest-client-0.1.0-linux-x86_64*'
+
+# 2. Verify BEFORE unpacking or running anything: the release
+#    attestation, the asset attestation, and the checksums.
+gh release verify v0.1.0 --repo konsterna/muse-gh-rest-client
+gh release verify-asset v0.1.0 muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz \
+  --repo konsterna/muse-gh-rest-client
+sha256sum -c muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz.sha256
+
+# 3. Unpack, verify the per-file checksums inside, place the binary
+tar -xzf muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz
+cd muse-gh-rest-client-0.1.0-linux-x86_64
+sha256sum -c SHA256SUMS
+cp gh-rest-client ../bin/gh-rest-client   # or any stable location
+```
+
+If any verification step fails, stop — do not run the binary.
+See [docs/setup.md](docs/setup.md) step 4 for details, including
+how the binary was built and how to reproduce it from source.
+
+### Option B — build from source
+
+```bash
 cd haskell
 cabal build exe:gh-rest-client
 cp "$(cabal list-bin exe:gh-rest-client)" ../bin/gh-rest-client
+```
 
-# 2. Create a registry (see docs/setup.md for the full procedure:
+### Then, for both routes
+
+```bash
+# 1. Create a registry (see docs/setup.md for the full procedure:
 #    one fine-grained PAT per repo, one Vault registration per repo)
 $EDITOR ../tokens.json
 
-# 3. Read a repository (uses that repo's own token)
+# 2. Read a repository (uses that repo's own token)
 ../bin/gh-rest-client repo --repo owner/repo
 ```
 

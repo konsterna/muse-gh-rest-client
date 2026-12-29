@@ -7,8 +7,13 @@ repository it was not issued for.
 
 ## 0. Prerequisites
 
-- GHC and cabal via [ghcup](https://www.haskell.org/ghcup/)
-  (developed against GHC 9.10.3 / cabal 3.16).
+- For the prebuilt-binary route (step 4A): the `gh` CLI, signed in
+  to GitHub, and a Muse VM (Ubuntu 24.04, x86_64) — the release
+  binary dynamically links only `libc`, `libm`, `libz` and
+  `libgmp.so.10`, all part of the standard VM image.
+- For the build-from-source route (step 4B): GHC and cabal via
+  [ghcup](https://www.haskell.org/ghcup/) (developed against
+  GHC 9.10.3 / cabal 3.16).
 - A GitHub account that owns (or administers) the target
   repositories.
 - An environment running [Muse](https://muse.ai) (Muse is Meta's
@@ -120,7 +125,41 @@ Rules the client enforces:
   token is unproven.
 - There is no default or fallback token.
 
-## 4. Build
+## 4. Install the client
+
+### 4A. Prebuilt binary from the GitHub Release (fast path)
+
+Releases are immutable and carry a GitHub-generated attestation,
+so the binary route is safe **only if you verify before running
+anything**. All Muse VMs run the same Ubuntu 24.04 x86_64 image,
+which is why a single prebuilt binary works across them.
+
+```bash
+# Download the package and its external checksum file
+gh release download v0.1.0 --repo konsterna/muse-gh-rest-client \
+  --pattern 'muse-gh-rest-client-0.1.0-linux-x86_64*'
+
+# Verify: release attestation, asset attestation, tarball checksum
+gh release verify v0.1.0 --repo konsterna/muse-gh-rest-client
+gh release verify-asset v0.1.0 muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz \
+  --repo konsterna/muse-gh-rest-client
+sha256sum -c muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz.sha256
+
+# Unpack, verify the per-file checksums inside, install the binary
+tar -xzf muse-gh-rest-client-0.1.0-linux-x86_64.tar.gz
+cd muse-gh-rest-client-0.1.0-linux-x86_64
+sha256sum -c SHA256SUMS
+cp gh-rest-client <your connector bin directory>/gh-rest-client
+chmod +x <your connector bin directory>/gh-rest-client
+```
+
+If any verification step fails or cannot be performed, stop and
+use the source route instead — never run an unverified binary.
+The package's `BUILD-INFO.txt` records the exact source commit,
+compiler and library versions the binary was built from, so the
+build is reproducible from the tagged source (route 4B).
+
+### 4B. Build from source
 
 ```bash
 cd haskell
