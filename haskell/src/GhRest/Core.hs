@@ -253,7 +253,7 @@ createPullRequest ref draft =
           ]
 
 resolveRefRequest :: RepoRef -> Text -> RequestSpec
-resolveRefRequest ref branch = branchRefRequest ref branch
+resolveRefRequest = branchRefRequest
 
 branchRefRequest :: RepoRef -> Text -> RequestSpec
 branchRefRequest ref branch =

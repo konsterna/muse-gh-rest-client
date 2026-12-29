@@ -35,6 +35,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isDigit)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -167,34 +168,34 @@ authdRequest name =
 
 parseAuthdResponse :: ByteString -> Either ClientError ByteString
 parseAuthdResponse raw = case BS.breakSubstring "\r\n\r\n" raw of
-  (headerBlock, rest) -> case BS.null rest of
-    True -> Left (CredentialProblem "authd returned a malformed HTTP response")
-    False ->
-      let body = BS.drop 4 rest
-          statusLine = fst (BS.breakSubstring "\r\n" headerBlock)
-       in case parseStatusLine statusLine of
-            Left err -> Left err
-            Right status -> case status == 200 of
-              True -> Right body
-              False ->
-                Left
-                  ( CredentialProblem
-                      ( "authd "
-                          <> surrogatePath
-                          <> " returned HTTP "
-                          <> T.pack (show status)
-                          <> ": "
-                          <> T.strip (TE.decodeUtf8With lenientDecode body)
+  (headerBlock, rest) ->
+    if BS.null rest
+      then Left (CredentialProblem "authd returned a malformed HTTP response")
+      else
+        let body = BS.drop 4 rest
+            statusLine = fst (BS.breakSubstring "\r\n" headerBlock)
+         in case parseStatusLine statusLine of
+              Left err -> Left err
+              Right status ->
+                if status == 200
+                  then Right body
+                  else
+                    Left
+                      ( CredentialProblem
+                          ( "authd "
+                              <> surrogatePath
+                              <> " returned HTTP "
+                              <> T.pack (show status)
+                              <> ": "
+                              <> T.strip (TE.decodeUtf8With lenientDecode body)
+                          )
                       )
-                  )
 
 parseStatusLine :: ByteString -> Either ClientError Int
 parseStatusLine line = case T.splitOn " " (TE.decodeUtf8With lenientDecode line) of
   (_ : codeText : _)
     | not (T.null codeText), T.all isDigit codeText ->
-        case readDecimal codeText of
-          Just n -> Right n
-          Nothing -> malformed
+        maybe malformed Right (readDecimal codeText)
   _ -> malformed
   where
     malformed =
@@ -216,7 +217,7 @@ readDecimal text = case reads (T.unpack text) of
 authdSocketPath :: IO FilePath
 authdSocketPath = do
   fromEnv <- lookupEnv "JARVIS_AUTHD_SOCK"
-  pure (case fromEnv of Just path -> path; Nothing -> "/run/hatch/auth/authd.sock")
+  pure (fromMaybe "/run/hatch/auth/authd.sock" fromEnv)
 
 -- | Fetch the surrogate for the named connection and check that its
 -- placement is @bearer_header@. Returns the surrogate only; the real
@@ -234,7 +235,7 @@ fetchBearerSurrogate credentialName = do
     -- bearerAuthorization built "Bearer <surrogate>"; the client
     -- core re-adds the scheme via withBearerAuth, so keep only the
     -- surrogate itself.
-    dropBearerPrefix value = T.drop (T.length "Bearer ") value
+    dropBearerPrefix = T.drop (T.length "Bearer ")
 
 fetchSurrogateEntry :: FilePath -> Text -> IO (Either ClientError SurrogateEntry)
 fetchSurrogateEntry socketPath credentialName = do
@@ -253,9 +254,9 @@ fetchSurrogateEntry socketPath credentialName = do
       pure (BS.concat (reverse chunks))
     readUntilEof sock acc = do
       chunk <- NSB.recv sock 65536
-      case BS.null chunk of
-        True -> pure acc
-        False -> readUntilEof sock (chunk : acc)
+      if BS.null chunk
+        then pure acc
+        else readUntilEof sock (chunk : acc)
 
 tryIO :: IO a -> IO (Either IOException a)
 tryIO = try

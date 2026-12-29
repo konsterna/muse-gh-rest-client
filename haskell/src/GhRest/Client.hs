@@ -198,7 +198,7 @@ pushFiles send surrogate ref branch message files deletePaths =
     baseTree <- pureE (parseCommitTreeSha commitBody)
     blobShas <- mapM (lift . createBlob) files
     let entries =
-          zipWith (\file sha -> AddEntry (rfPath file) sha) files blobShas
+          zipWith (AddEntry . rfPath) files blobShas
             ++ map DeleteEntry deletePaths
     treeBody <- lift (runRaw send surrogate (createTreeRequest ref baseTree entries))
     newTree <- pureE (parseCreatedSha treeBody)

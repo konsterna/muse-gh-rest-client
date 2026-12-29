@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install libgmp headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgmp-dev
+
+      - name: Set up Haskell
+        uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
+        with:
+          ghc-version: '9.10.3'
+          cabal-version: '3.16'
+
+      - name: Cache the Cabal store and build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cabal/store
+            haskell/dist-newstyle
+          key: ${{ runner.os }}-ghc9.10.3-cabal-${{ hashFiles('haskell/cabal.project', 'haskell/*.cabal', 'haskell/cabal.project.freeze') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc9.10.3-cabal-
+
+      - name: Update the package index
+        run: cabal update
+
+      - name: Build
+        working-directory: haskell
+        run: cabal build all --enable-tests
+
+      - name: Test
+        working-directory: haskell
+        run: cabal test
+
+      - name: Set up HLint
+        uses: haskell-actions/hlint-setup@fe9cd1cd1af94a23900c06738e73f6ddb092966a # v2.4.10
+        with:
+          version: '3.8'
+
+      - name: Run HLint
+        run: hlint haskell/src haskell/app haskell/test
+
+      - name: Check the Cabal version matches the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          cabal_version="$(grep -E '^version:' haskell/gh-rest-client.cabal | awk '{print $2}')"
+          echo "tag: ${tag_version} / cabal: ${cabal_version}"
+          if [ "${tag_version}" != "${cabal_version}" ]; then
+            echo "Version mismatch: tag v${tag_version} does not match Cabal version ${cabal_version}" >&2
+            exit 1
+          fi
