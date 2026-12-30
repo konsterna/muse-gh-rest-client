@@ -40,11 +40,25 @@ not part of the published tree.
     placement is accepted. Surrogates are never logged.
   - `GhRest.Transport` — http-client with the environment proxy
     (the surrogate swap happens on the proxied egress path),
-    redirects refused, adapted from the Garmin transport.
+    redirects refused, adapted from the Garmin transport. A second
+    path, `newHttpDownload`, reports a response (status, headers,
+    body) without following redirects — handling both ways
+    http-client signals an unfollowed redirect (the response
+    itself, or a `TooManyRedirects` exception carrying the response
+    history) — so the client can follow download redirects itself.
+  - `GhRest.Logs` — pure core for Actions log downloads: ZIP
+    extraction (via `zip-archive`), payload classification (a run's
+    logs are a ZIP of per-step files; a job's logs are one
+    plain-text file), jobs-response parsing, and failed-step
+    selection.
   - `GhRest.Client` — orchestration over an injected `HttpSend`;
     `pushFiles` runs the Git Data sequence (branch ref → commit →
     base tree → blobs → tree → commit → non-force ref update) and
     stops at the first failure, leaving the branch untouched.
+    `downloadBytes` follows the logs endpoints' redirect itself:
+    only the first request (to `api.github.com`) carries the Bearer
+    surrogate; the signed download URL is fetched with no
+    Authorization header, over at most 5 hops.
   - `app/Main.hs` — hand-rolled CLI; exit codes 0 (success), 1
     (operational failure), 2 (usage error / registry refusal).
 - **Commands**: `repo`, `get-file` (writes the decoded raw bytes to
@@ -56,7 +70,9 @@ not part of the published tree.
   (arguments-file JSON: `tag_name` required, `target_commitish` /
   `name` / `body` / `draft` / `prerelease` /
   `generate_release_notes` passed through when present),
-  `list-releases`, `list-release-assets`.
+  `list-releases`, `list-release-assets`, `run-logs` / `job-logs`
+  (download and print Actions logs; `--failed-only` prints only
+  the failed steps' logs, mirroring `gh run view --log-failed`).
 
 ## Build notes
 
@@ -67,7 +83,12 @@ not part of the published tree.
   the cached ones). `cabal.project.local` (not published) adds
   `extra-lib-dirs` pointing at a local `.lib/` with a
   `libgmp.so -> libgmp.so.10` symlink, the same workaround the
-  Garmin connector uses.
+  Garmin connector uses. Store builds of new dependencies (e.g.
+  `digest`, pulled in by `zip-archive`) do not see that
+  `extra-lib-dirs`; build once with
+  `LIBRARY_PATH=<haskell dir>/.lib cabal build` so their link steps
+  find `libgmp.so`. CI installs `libgmp-dev` and needs neither
+  workaround.
 
 ## TDD record (RED → GREEN)
 
@@ -148,3 +169,53 @@ Write smoke on `konsterna/kvadrat` only, fully cleaned up:
    `get-file --ref muse-connector-smoke` returned HTTP 404
    ("No commit found for the ref"), and `list-pulls` showed no open
    PRs. No lasting changes remain in the repository.
+
+## Actions logs (issue #20, 2026-12-31)
+
+Probe first (throwaway harness over the client's own credential
+stack, `konsterna/stroke` run `52769364464`):
+
+1. `GET /repos/konsterna/stroke/actions/runs/52769364464/logs`
+   with the surrogate → **302**, `Location` on
+   `results-receiver.actions.githubusercontent.com` (signed
+   `filename` + `signature` query parameters).
+2. The signed URL fetched with **no** Authorization header →
+   **200**, `application/zip`. The job-logs endpoint redirects to
+   `productionresultssa8.blob.core.windows.net` and serves one
+   plain-text file (UTF-8 BOM, timestamped lines) instead of a ZIP.
+
+So the download path is viable under the connector's egress
+policy; the surrogate is never sent to the redirect target.
+
+Archive shapes observed live:
+
+- Normal run archive: one combined file per job at the root
+  (`0_<job name>.txt`, …), plus `<job name>/system.txt` and one
+  `<job name>/<step number>_<step name>.txt` per step.
+- The same endpoint for run `52769364464` later served a
+  **degraded** archive with only the combined file and
+  `system.txt` (48,049 bytes; the per-step form was 103,510 bytes
+  when first probed). Failed-only selection therefore falls back
+  to slicing the combined file by the failed step's
+  `started_at`/`completed_at` window from the jobs API (second
+  granularity, inclusive; untimestamped continuation lines follow
+  the preceding timestamp). Plain `run-logs` on a degraded archive
+  prints everything it contains.
+- `job-logs --failed-only` selects the job's failed steps out of
+  its run's archive (same selection as `run-logs --failed-only`,
+  scoped to the one job): the plain-text job log has no reliable
+  per-step boundaries to filter by.
+
+Live smoke (built binary, `konsterna/stroke`):
+
+- `run-logs --run 52769364464 --failed-only` → exactly step 23
+  ("Verify the assembled site in a real browser", 49,223 bytes),
+  including its `1 check(s) failed.` and
+  `[ELIFECYCLE] Command failed with exit code 1.` lines.
+- `run-logs --run 52781597738` (successful run) → 440,258 bytes of
+  framed per-step files.
+- `job-logs --job 163329890694` → the job's full 430,992-byte text
+  log; `--failed-only` → the same step-23 slice as above.
+- Unregistered repo → registry refusal, exit 2, before any network
+  call. One transient `http 403` with an empty body was seen on the
+  first smoke attempt and did not reproduce on retry.

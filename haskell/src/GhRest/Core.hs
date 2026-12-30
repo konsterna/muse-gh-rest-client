@@ -48,6 +48,10 @@ module GhRest.Core
     createReleaseRequest,
     listReleasesRequest,
     listReleaseAssetsRequest,
+    runLogsRequest,
+    jobLogsRequest,
+    runJobsRequest,
+    jobRequest,
     closePullRequest,
     updatePullRequest,
     parseObjectSha,
@@ -417,6 +421,30 @@ listReleaseAssetsRequest ref releaseId =
         <> T.pack (show releaseId)
         <> "/assets?per_page=100"
     )
+-- | The logs download for one workflow run. GitHub answers this
+-- with a redirect to a signed URL (see "GhRest.Client" for the
+-- redirect-following download).
+runLogsRequest :: RepoRef -> Int -> RequestSpec
+runLogsRequest ref runId =
+  request Get (apiBase <> repoPath ref <> "/actions/runs/" <> T.pack (show runId) <> "/logs")
+
+-- | The logs download for one job: a redirect to a signed URL
+-- serving the job's plain-text log.
+jobLogsRequest :: RepoRef -> Int -> RequestSpec
+jobLogsRequest ref jobId =
+  request Get (apiBase <> repoPath ref <> "/actions/jobs/" <> T.pack (show jobId) <> "/logs")
+
+-- | All jobs of one run (used to find failed steps for
+-- @--failed-only@).
+runJobsRequest :: RepoRef -> Int -> RequestSpec
+runJobsRequest ref runId =
+  request Get (apiBase <> repoPath ref <> "/actions/runs/" <> T.pack (show runId) <> "/jobs?per_page=100")
+
+-- | One job (used to scope @job-logs --failed-only@ to that job's
+-- run and failed steps).
+jobRequest :: RepoRef -> Int -> RequestSpec
+jobRequest ref jobId =
+  request Get (apiBase <> repoPath ref <> "/actions/jobs/" <> T.pack (show jobId))
 
 closePullRequest :: RepoRef -> Int -> RequestSpec
 closePullRequest ref number =
