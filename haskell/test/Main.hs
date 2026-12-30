@@ -19,6 +19,8 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Vector as V
+import Data.Version (makeVersion, showVersion)
+import qualified Paths_gh_rest_client
 import System.Exit (exitFailure)
 
 import GhRest.Client
@@ -94,6 +96,7 @@ import GhRest.Registry
     repoOwner,
     unRepoRef,
   )
+import GhRest.Version (versionString)
 
 -- ---------------------------------------------------------------------------
 -- Tiny test harness
@@ -378,7 +381,15 @@ tests =
     eq
       "authd response non-200 is error"
       True
-      (case parseAuthdResponse "HTTP/1.1 403 Forbidden\r\n\r\nnope" of Left (CredentialProblem _) -> True; _ -> False)
+      (case parseAuthdResponse "HTTP/1.1 403 Forbidden\r\n\r\nnope" of Left (CredentialProblem _) -> True; _ -> False),
+    eq
+      "version string renders the program name and version"
+      "gh-rest-client 0.2.0"
+      (versionString (makeVersion [0, 2, 0])),
+    eq
+      "version string matches the package version"
+      ("gh-rest-client " ++ showVersion Paths_gh_rest_client.version)
+      (versionString Paths_gh_rest_client.version)
   ]
 
 -- Registry accessor used by tests (kept tiny; Registry fields are the API)
