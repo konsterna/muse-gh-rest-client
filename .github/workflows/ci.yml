@@ -21,6 +21,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgmp-dev
 
+      # Temporary workaround: haskell-actions/setup re-downloads GHC and Cabal on every run because it has no built-in caching (upstream: haskell-actions/setup#52). This step caches the ghcup installation so the setup step can reuse an already-installed toolchain. The cache key names the exact GHC and Cabal versions and there are deliberately no restore-keys, so a cache entry for a different toolchain is never restored. Tracked in this repository's issues; remove this step when the setup action gains built-in caching, or when this workflow adopts a published caching setup action.
+      - name: Cache the ghcup toolchain (temporary workaround)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.ghcup
+          key: ${{ runner.os }}-ghcup-ghc9.10.3-cabal3.16
+
       - name: Set up Haskell
         uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         with:
