@@ -19,6 +19,8 @@ module GhRest.Core
     parseIssueDraft,
     PullDraft (..),
     parsePullDraft,
+    ReleaseDraft (..),
+    parseReleaseDraft,
     PullState (..),
     PullUpdate (..),
     parsePullUpdate,
@@ -43,6 +45,9 @@ module GhRest.Core
     updateRefRequest,
     deleteRefRequest,
     listRunsRequest,
+    createReleaseRequest,
+    listReleasesRequest,
+    listReleaseAssetsRequest,
     closePullRequest,
     updatePullRequest,
     parseObjectSha,
@@ -256,6 +261,42 @@ parsePullStateField o = case KM.lookup (Key.fromText "state") o of
   Just (String "closed") -> Right (Just PullClosed)
   Just _ -> Left (ParseProblem "pull request update field \"state\" must be \"open\" or \"closed\"")
 
+-- | A field that may be absent; when present it must be a boolean.
+optionalBool :: KM.KeyMap Value -> Text -> Either ClientError (Maybe Bool)
+optionalBool o key = case KM.lookup (Key.fromText key) o of
+  Nothing -> Right Nothing
+  Just (Bool b) -> Right (Just b)
+  Just _ -> Left (ParseProblem ("field \"" <> key <> "\" must be a boolean"))
+
+-- ---------------------------------------------------------------------------
+-- Release drafts parsed from caller-supplied JSON (Parse, Don't
+-- Validate). Only @tag_name@ is required; every other field is
+-- passed through to the create-release endpoint only when present.
+
+data ReleaseDraft = ReleaseDraft
+  { releaseTagName :: Text,
+    releaseTargetCommitish :: Maybe Text,
+    releaseName :: Maybe Text,
+    releaseBody :: Maybe Text,
+    releaseDraft :: Maybe Bool,
+    releasePrerelease :: Maybe Bool,
+    releaseGenerateNotes :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+parseReleaseDraft :: Value -> Either ClientError ReleaseDraft
+parseReleaseDraft value = case value of
+  Object o -> do
+    tagName <- requiredNonEmpty o "tag_name"
+    target <- optionalNonEmpty o "target_commitish"
+    name <- optionalPresentString o "name"
+    body <- optionalPresentString o "body"
+    draft <- optionalBool o "draft"
+    prerelease <- optionalBool o "prerelease"
+    generate <- optionalBool o "generate_release_notes"
+    Right (ReleaseDraft tagName target name body draft prerelease generate)
+  _ -> Left (ParseProblem "release arguments were not a JSON object")
+
 -- ---------------------------------------------------------------------------
 -- Ref sources for create-branch: a full commit SHA, or a branch name
 -- to resolve through the API.
@@ -344,6 +385,38 @@ deleteRefRequest ref branch =
 listRunsRequest :: RepoRef -> RequestSpec
 listRunsRequest ref =
   request Get (apiBase <> repoPath ref <> "/actions/runs?per_page=30")
+
+-- | POST a create-release request carrying exactly the fields the
+-- caller supplied; absent fields stay absent so GitHub applies its
+-- own defaults.
+createReleaseRequest :: RepoRef -> ReleaseDraft -> RequestSpec
+createReleaseRequest ref draft =
+  jsonRequest Post (apiBase <> repoPath ref <> "/releases") (object (catMaybes fields))
+  where
+    fields =
+      [ Just ("tag_name" .= releaseTagName draft),
+        fmap ("target_commitish" .=) (releaseTargetCommitish draft),
+        fmap ("name" .=) (releaseName draft),
+        fmap ("body" .=) (releaseBody draft),
+        fmap ("draft" .=) (releaseDraft draft),
+        fmap ("prerelease" .=) (releasePrerelease draft),
+        fmap ("generate_release_notes" .=) (releaseGenerateNotes draft)
+      ]
+
+listReleasesRequest :: RepoRef -> RequestSpec
+listReleasesRequest ref =
+  request Get (apiBase <> repoPath ref <> "/releases?per_page=100")
+
+listReleaseAssetsRequest :: RepoRef -> Int -> RequestSpec
+listReleaseAssetsRequest ref releaseId =
+  request
+    Get
+    ( apiBase
+        <> repoPath ref
+        <> "/releases/"
+        <> T.pack (show releaseId)
+        <> "/assets?per_page=100"
+    )
 
 closePullRequest :: RepoRef -> Int -> RequestSpec
 closePullRequest ref number =
