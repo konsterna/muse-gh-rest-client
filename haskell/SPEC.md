@@ -52,10 +52,11 @@ not part of the published tree.
   `create-pull`, `create-branch`, `push-files` (one commit, manifest
   entries `{path, contentFile}` / `{path, delete: true}`, content
   files resolved relative to the manifest), `list-runs`,
-  `close-pull`, `delete-branch`, `create-release` (arguments-file
-  JSON: `tag_name` required, `target_commitish` / `name` / `body` /
-  `draft` / `prerelease` / `generate_release_notes` passed through
-  when present), `list-releases`, `list-release-assets`.
+  `close-pull`, `update-pull`, `delete-branch`, `create-release`
+  (arguments-file JSON: `tag_name` required, `target_commitish` /
+  `name` / `body` / `draft` / `prerelease` /
+  `generate_release_notes` passed through when present),
+  `list-releases`, `list-release-assets`.
 
 ## Build notes
 
@@ -106,7 +107,7 @@ Reads (all through the built `bin/gh-rest-client`):
 `create-release`, `list-releases`, and `list-release-assets` were
 added for issues #19 and #16 (TDD: the new tests failed to build
 with GHC-61689 "not exported" errors before the implementation;
-96/96 tests pass and HLint reports no hints after).
+the combined tree passes 108/108 tests and HLint reports no hints after).
 
 **Asset upload is deliberately not implemented.** A live probe was
 run before the design was settled: a throwaway harness using only

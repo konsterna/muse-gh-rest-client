@@ -60,12 +60,15 @@ import GhRest.Client
     listRuns,
     pushFiles,
     runJson,
+    updatePull,
   )
 import GhRest.Core
   ( IssueDraft (..),
     ListState (..),
     Method (..),
     PullDraft (..),
+    PullState (..),
+    PullUpdate (..),
     RefSource (..),
     ReleaseDraft (..),
     RequestSpec (..),
@@ -96,11 +99,13 @@ import GhRest.Core
     ManifestEntry (..),
     parseObjectSha,
     parsePullDraft,
+    parsePullUpdate,
     parseRefSource,
     parseReleaseDraft,
     renderMethod,
     repoRequest,
     resolveRefRequest,
+    updatePullRequest,
     updateRefRequest,
     withBearerAuth,
   )
@@ -368,6 +373,24 @@ tests =
           Left err -> ("create-pull request", pure (Fail (show err)))
       )
       "create-pull request",
+    eq
+      "pull update parses title and body"
+      (Right (PullUpdate (Just "T2") (Just "B2") Nothing Nothing))
+      (parsePullUpdate (jsonValue "{\"title\":\"T2\",\"body\":\"B2\"}")),
+    eq
+      "pull update parses state and base"
+      (Right (PullUpdate Nothing Nothing (Just PullClosed) (Just "dev")))
+      (parsePullUpdate (jsonValue "{\"state\":\"closed\",\"base\":\"dev\"}")),
+    eq
+      "pull update parses open state"
+      (Right (PullUpdate Nothing Nothing (Just PullOpen) Nothing))
+      (parsePullUpdate (jsonValue "{\"state\":\"open\"}")),
+    isLeft "pull update rejects invalid state" (parsePullUpdate (jsonValue "{\"state\":\"all\"}")),
+    isLeft "pull update rejects empty update" (parsePullUpdate (jsonValue "{}")),
+    isLeft "pull update rejects non-object" (parsePullUpdate (jsonValue "[1,2]")),
+    isLeft "pull update rejects non-string title" (parsePullUpdate (jsonValue "{\"title\":5}")),
+    isLeft "pull update rejects empty title" (parsePullUpdate (jsonValue "{\"title\":\"  \"}")),
+    isLeft "pull update rejects empty base" (parsePullUpdate (jsonValue "{\"base\":\"\"}")),
     -- Release drafts and release requests
     eq
       "release draft parses full"
@@ -483,6 +506,30 @@ tests =
             )
       )
       "close-pull request",
+    withRepo
+      ( \r -> case parsePullUpdate (jsonValue "{\"title\":\"T2\",\"body\":\"B2\"}") of
+          Right u ->
+            eq
+              "update-pull request"
+              (Patch, "https://api.github.com/repos/konsterna/kvadrat/pulls/7", Just (String "T2"), Just (String "B2"), Nothing, Nothing)
+              ( let spec = updatePullRequest r 7 u
+                 in (reqMethod spec, reqUrl spec, field "title" (bodyJson spec), field "body" (bodyJson spec), field "state" (bodyJson spec), field "base" (bodyJson spec))
+              )
+          Left err -> ("update-pull request", pure (Fail (show err)))
+      )
+      "update-pull request",
+    withRepo
+      ( \r -> case parsePullUpdate (jsonValue "{\"state\":\"closed\"}") of
+          Right u ->
+            eq
+              "update-pull request state only"
+              (Just (String "closed"), Nothing, Nothing)
+              ( let spec = updatePullRequest r 7 u
+                 in (field "state" (bodyJson spec), field "title" (bodyJson spec), field "base" (bodyJson spec))
+              )
+          Left err -> ("update-pull request state only", pure (Fail (show err)))
+      )
+      "update-pull request state only",
     eq "renderMethod" ("GET", "POST", "PATCH", "DELETE") (renderMethod Get, renderMethod Post, renderMethod Patch, renderMethod Delete),
     -- Git Data API building blocks
     withRepo
@@ -733,6 +780,19 @@ clientTests = do
             result <- closePull send6 "hsurr:test" r 7
             pure $ case result of
               Right value | field "state" value == Just (String "closed") -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "updatePull patches and returns",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            recU <- newIORef []
+            let sendU = fakeTransport recU (const (200, "{\"number\":7,\"title\":\"T2\"}"))
+            result <- updatePull sendU "hsurr:test" r 7 (PullUpdate (Just "T2") Nothing Nothing Nothing)
+            reqs <- readIORef recU
+            pure $ case (result, reqs) of
+              (Right value, [one])
+                | reqMethod one == Patch && field "title" value == Just (String "T2") -> Pass
               other -> Fail ("unexpected: " ++ show other)
       ),
       ( "createIssue returns number",

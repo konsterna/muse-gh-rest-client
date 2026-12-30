@@ -120,6 +120,7 @@ the write path.
 | `list-runs --repo owner/repo` | Recent Actions workflow runs (read-only) |
 | `close-pull --repo owner/repo --number N` | Close a pull request |
 | `delete-branch --repo owner/repo --branch B` | Delete a branch |
+| `update-pull --repo owner/repo --number N --arguments-file F` | Update a PR from `{"title"?, "body"?, "state"?, "base"?}` (at least one field) |
 | `create-release --repo owner/repo --arguments-file F` | Create a release from `{"tag_name", "target_commitish"?, "name"?, "body"?, "draft"?, "prerelease"?, "generate_release_notes"?}` (only `tag_name` is required; present fields are passed through) |
 | `list-releases --repo owner/repo` | List releases, including drafts visible to the token |
 | `list-release-assets --repo owner/repo --release ID` | List a release's assets |

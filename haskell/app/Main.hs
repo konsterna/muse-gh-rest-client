@@ -13,6 +13,7 @@
 -- > gh-rest-client push-files --repo owner/repo --branch NAME --message MSG --manifest manifest.json
 -- > gh-rest-client list-runs --repo owner/repo
 -- > gh-rest-client close-pull --repo owner/repo --number N
+-- > gh-rest-client update-pull --repo owner/repo --number N --arguments-file pull-update.json
 -- > gh-rest-client delete-branch --repo owner/repo --branch NAME
 -- > gh-rest-client create-release --repo owner/repo --arguments-file release.json
 -- > gh-rest-client list-releases --repo owner/repo
@@ -56,6 +57,7 @@ import GhRest.Client
     listReleases,
     listRuns,
     pushFiles,
+    updatePull,
   )
 import GhRest.Core
   ( ListState (..),
@@ -64,6 +66,7 @@ import GhRest.Core
     parseListState,
     parseManifest,
     parsePullDraft,
+    parsePullUpdate,
     parseRefSource,
     parseReleaseDraft,
   )
@@ -95,6 +98,7 @@ data Command
   | PushFilesCmd RepoRef Text Text FilePath
   | ListRunsCmd RepoRef
   | ClosePullCmd RepoRef Int
+  | UpdatePullCmd RepoRef Int FilePath
   | DeleteBranchCmd RepoRef Text
   | CreateReleaseCmd RepoRef FilePath
   | ListReleasesCmd RepoRef
@@ -167,6 +171,15 @@ parseCommand args = case args of
         case reads raw of
           [(n, "")] -> ClosePullCmd <$> repoArg flags <*> pure n
           _ -> Left ("argument --number: invalid integer value: '" ++ raw ++ "'")
+      "update-pull" -> do
+        raw <- flagValue flags "--number"
+        case reads raw of
+          [(n, "")] ->
+            UpdatePullCmd
+              <$> repoArg flags
+              <*> pure n
+              <*> flagValue flags "--arguments-file"
+          _ -> Left ("argument --number: invalid integer value: '" ++ raw ++ "'")
       "delete-branch" ->
         DeleteBranchCmd <$> repoArg flags <*> (T.pack <$> flagValue flags "--branch")
       "create-release" -> CreateReleaseCmd <$> repoArg flags <*> flagValue flags "--arguments-file"
@@ -182,8 +195,8 @@ parseCommand args = case args of
               ++ other
               ++ "' (choose from 'repo', 'get-file', 'list-issues', 'create-issue', \
                  \'list-pulls', 'create-pull', 'create-branch', 'push-files', \
-                 \'list-runs', 'close-pull', 'delete-branch', 'create-release', \
-                 \'list-releases', 'list-release-assets')"
+                 \'list-runs', 'close-pull', 'update-pull', 'delete-branch', \
+                 \'create-release', 'list-releases', 'list-release-assets')"
           )
 
 commandRepo :: Command -> RepoRef
@@ -198,6 +211,7 @@ commandRepo cmd = case cmd of
   PushFilesCmd ref _ _ _ -> ref
   ListRunsCmd ref -> ref
   ClosePullCmd ref _ -> ref
+  UpdatePullCmd ref _ _ -> ref
   DeleteBranchCmd ref _ -> ref
   CreateReleaseCmd ref _ -> ref
   ListReleasesCmd ref -> ref
@@ -284,6 +298,11 @@ runCommand send surrogate cmd = case cmd of
         pushFiles send surrogate ref branch message files deletes >>= finish
   ListRunsCmd ref -> listRuns send surrogate ref >>= finish
   ClosePullCmd ref number -> closePull send surrogate ref number >>= finish
+  UpdatePullCmd ref number file -> do
+    parsed <- readJsonFile file
+    case parsed >>= parsePullUpdate of
+      Left err -> failWith err
+      Right update -> updatePull send surrogate ref number update >>= finish
   DeleteBranchCmd ref branch -> deleteBranch send surrogate ref branch >>= finish
   CreateReleaseCmd ref file -> do
     parsed <- readJsonFile file
