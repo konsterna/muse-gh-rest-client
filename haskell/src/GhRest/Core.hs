@@ -19,6 +19,9 @@ module GhRest.Core
     parseIssueDraft,
     PullDraft (..),
     parsePullDraft,
+    PullState (..),
+    PullUpdate (..),
+    parsePullUpdate,
     RefSource (..),
     parseRefSource,
     TreeEntry (..),
@@ -41,6 +44,7 @@ module GhRest.Core
     deleteRefRequest,
     listRunsRequest,
     closePullRequest,
+    updatePullRequest,
     parseObjectSha,
     parseCommitTreeSha,
     parseCreatedSha,
@@ -57,6 +61,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isHexDigit)
+import Data.Maybe (catMaybes)
 import Data.Scientific (toBoundedInteger)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -189,6 +194,68 @@ optionalString o key = case KM.lookup (Key.fromText key) o of
   Just (String text) -> Just text
   _ -> Nothing
 
+-- | A field that may be absent; when present it must be a non-empty
+-- string.
+optionalNonEmpty :: KM.KeyMap Value -> Text -> Either ClientError (Maybe Text)
+optionalNonEmpty o key = case KM.lookup (Key.fromText key) o of
+  Nothing -> Right Nothing
+  Just (String text)
+    | not (T.null (T.strip text)) -> Right (Just text)
+  _ -> Left (ParseProblem ("field \"" <> key <> "\" must be a non-empty string"))
+
+-- | A field that may be absent; when present it must be a string. An
+-- empty string is a real value here: it clears the field.
+optionalPresentString :: KM.KeyMap Value -> Text -> Either ClientError (Maybe Text)
+optionalPresentString o key = case KM.lookup (Key.fromText key) o of
+  Nothing -> Right Nothing
+  Just (String text) -> Right (Just text)
+  Just _ -> Left (ParseProblem ("field \"" <> key <> "\" must be a string"))
+
+-- ---------------------------------------------------------------------------
+-- Pull request updates parsed from caller-supplied JSON. Every field
+-- is optional, but at least one must be present, and a field that is
+-- present must be well-formed (Parse, Don't Validate). Only the
+-- fields the update-pull endpoint accepts are carried through:
+-- title, body, state, base.
+
+data PullState = PullOpen | PullClosed deriving (Eq, Show)
+
+pullStateParam :: PullState -> Text
+pullStateParam state = case state of
+  PullOpen -> "open"
+  PullClosed -> "closed"
+
+data PullUpdate = PullUpdate
+  { pullUpdateTitle :: Maybe Text,
+    pullUpdateBody :: Maybe Text,
+    pullUpdateState :: Maybe PullState,
+    pullUpdateBase :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+parsePullUpdate :: Value -> Either ClientError PullUpdate
+parsePullUpdate value = case value of
+  Object o -> do
+    title <- optionalNonEmpty o "title"
+    body <- optionalPresentString o "body"
+    state <- parsePullStateField o
+    base <- optionalNonEmpty o "base"
+    case (title, body, state, base) of
+      (Nothing, Nothing, Nothing, Nothing) ->
+        Left
+          ( ParseProblem
+              "pull request update has no fields to change (expected at least one of \"title\", \"body\", \"state\", \"base\")"
+          )
+      _ -> Right (PullUpdate title body state base)
+  _ -> Left (ParseProblem "pull request update arguments were not a JSON object")
+
+parsePullStateField :: KM.KeyMap Value -> Either ClientError (Maybe PullState)
+parsePullStateField o = case KM.lookup (Key.fromText "state") o of
+  Nothing -> Right Nothing
+  Just (String "open") -> Right (Just PullOpen)
+  Just (String "closed") -> Right (Just PullClosed)
+  Just _ -> Left (ParseProblem "pull request update field \"state\" must be \"open\" or \"closed\"")
+
 -- ---------------------------------------------------------------------------
 -- Ref sources for create-branch: a full commit SHA, or a branch name
 -- to resolve through the API.
@@ -284,6 +351,22 @@ closePullRequest ref number =
     Patch
     (apiBase <> repoPath ref <> "/pulls/" <> T.pack (show number))
     (object ["state" .= ("closed" :: Text)])
+
+-- | PATCH a pull request with exactly the fields the caller asked
+-- to change; fields absent from the update are absent from the body.
+updatePullRequest :: RepoRef -> Int -> PullUpdate -> RequestSpec
+updatePullRequest ref number update =
+  jsonRequest
+    Patch
+    (apiBase <> repoPath ref <> "/pulls/" <> T.pack (show number))
+    (object (catMaybes fields))
+  where
+    fields =
+      [ fmap ("title" .=) (pullUpdateTitle update),
+        fmap ("body" .=) (pullUpdateBody update),
+        fmap (("state" .=) . pullStateParam) (pullUpdateState update),
+        fmap ("base" .=) (pullUpdateBase update)
+      ]
 
 -- ---------------------------------------------------------------------------
 -- Git Data API building blocks (push-files)

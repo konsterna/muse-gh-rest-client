@@ -119,6 +119,7 @@ the write path.
 | `push-files --repo owner/repo --branch B --message M --manifest F` | Push many files as **one commit** via the Git Data API |
 | `list-runs --repo owner/repo` | Recent Actions workflow runs (read-only) |
 | `close-pull --repo owner/repo --number N` | Close a pull request |
+| `update-pull --repo owner/repo --number N --arguments-file F` | Update a PR from `{"title"?, "body"?, "state"?, "base"?}` (at least one field) |
 | `delete-branch --repo owner/repo --branch B` | Delete a branch |
 
 Exit codes: `0` success (result JSON on stdout, except `get-file`,

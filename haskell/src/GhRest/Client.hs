@@ -22,6 +22,7 @@ module GhRest.Client
     createBranch,
     deleteBranch,
     closePull,
+    updatePull,
     ResolvedFile (..),
     pushFiles,
   )
@@ -39,6 +40,7 @@ import GhRest.Core
   ( IssueDraft,
     ListState,
     PullDraft,
+    PullUpdate,
     RefSource (..),
     RequestSpec (..),
     TreeEntry (..),
@@ -62,6 +64,7 @@ import GhRest.Core
     parseObjectSha,
     repoRequest,
     resolveRefRequest,
+    updatePullRequest,
     updateRefRequest,
     withBearerAuth,
   )
@@ -136,6 +139,10 @@ listRuns send surrogate ref = runJson send surrogate (listRunsRequest ref)
 
 closePull :: HttpSend -> Text -> RepoRef -> Int -> IO (Either ClientError Value)
 closePull send surrogate ref number = runJson send surrogate (closePullRequest ref number)
+
+updatePull :: HttpSend -> Text -> RepoRef -> Int -> PullUpdate -> IO (Either ClientError Value)
+updatePull send surrogate ref number update =
+  runJson send surrogate (updatePullRequest ref number update)
 
 deleteBranch :: HttpSend -> Text -> RepoRef -> Text -> IO (Either ClientError Value)
 deleteBranch send surrogate ref branch = do
