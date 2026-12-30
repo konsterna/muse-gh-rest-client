@@ -14,6 +14,9 @@
 -- > gh-rest-client list-runs --repo owner/repo
 -- > gh-rest-client close-pull --repo owner/repo --number N
 -- > gh-rest-client delete-branch --repo owner/repo --branch NAME
+-- > gh-rest-client create-release --repo owner/repo --arguments-file release.json
+-- > gh-rest-client list-releases --repo owner/repo
+-- > gh-rest-client list-release-assets --repo owner/repo --release ID
 --
 -- The repository is resolved through the token registry
 -- (default: ~/workspace/custom-connectors/custom.gh-rest/tokens.json,
@@ -43,11 +46,14 @@ import GhRest.Client
     createBranch,
     createIssue,
     createPull,
+    createRelease,
     deleteBranch,
     getFileBytes,
     getRepo,
     listIssues,
     listPulls,
+    listReleaseAssets,
+    listReleases,
     listRuns,
     pushFiles,
   )
@@ -59,6 +65,7 @@ import GhRest.Core
     parseManifest,
     parsePullDraft,
     parseRefSource,
+    parseReleaseDraft,
   )
 import GhRest.Credential (fetchBearerSurrogate)
 import GhRest.Error (ClientError (..), renderError)
@@ -89,6 +96,9 @@ data Command
   | ListRunsCmd RepoRef
   | ClosePullCmd RepoRef Int
   | DeleteBranchCmd RepoRef Text
+  | CreateReleaseCmd RepoRef FilePath
+  | ListReleasesCmd RepoRef
+  | ListReleaseAssetsCmd RepoRef Int
 
 -- ---------------------------------------------------------------------------
 -- Argument parsing (hand-rolled, argparse-shaped errors)
@@ -159,13 +169,21 @@ parseCommand args = case args of
           _ -> Left ("argument --number: invalid integer value: '" ++ raw ++ "'")
       "delete-branch" ->
         DeleteBranchCmd <$> repoArg flags <*> (T.pack <$> flagValue flags "--branch")
+      "create-release" -> CreateReleaseCmd <$> repoArg flags <*> flagValue flags "--arguments-file"
+      "list-releases" -> ListReleasesCmd <$> repoArg flags
+      "list-release-assets" -> do
+        raw <- flagValue flags "--release"
+        case reads raw of
+          [(n, "")] -> ListReleaseAssetsCmd <$> repoArg flags <*> pure n
+          _ -> Left ("argument --release: invalid integer value: '" ++ raw ++ "'")
       other ->
         Left
           ( "argument command: invalid choice: '"
               ++ other
               ++ "' (choose from 'repo', 'get-file', 'list-issues', 'create-issue', \
                  \'list-pulls', 'create-pull', 'create-branch', 'push-files', \
-                 \'list-runs', 'close-pull', 'delete-branch')"
+                 \'list-runs', 'close-pull', 'delete-branch', 'create-release', \
+                 \'list-releases', 'list-release-assets')"
           )
 
 commandRepo :: Command -> RepoRef
@@ -181,6 +199,9 @@ commandRepo cmd = case cmd of
   ListRunsCmd ref -> ref
   ClosePullCmd ref _ -> ref
   DeleteBranchCmd ref _ -> ref
+  CreateReleaseCmd ref _ -> ref
+  ListReleasesCmd ref -> ref
+  ListReleaseAssetsCmd ref _ -> ref
 
 -- ---------------------------------------------------------------------------
 -- IO helpers
@@ -264,6 +285,14 @@ runCommand send surrogate cmd = case cmd of
   ListRunsCmd ref -> listRuns send surrogate ref >>= finish
   ClosePullCmd ref number -> closePull send surrogate ref number >>= finish
   DeleteBranchCmd ref branch -> deleteBranch send surrogate ref branch >>= finish
+  CreateReleaseCmd ref file -> do
+    parsed <- readJsonFile file
+    case parsed >>= parseReleaseDraft of
+      Left err -> failWith err
+      Right draft -> createRelease send surrogate ref draft >>= finish
+  ListReleasesCmd ref -> listReleases send surrogate ref >>= finish
+  ListReleaseAssetsCmd ref releaseId ->
+    listReleaseAssets send surrogate ref releaseId >>= finish
   where
     finish result = case result of
       Left err -> failWith err

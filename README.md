@@ -120,6 +120,11 @@ the write path.
 | `list-runs --repo owner/repo` | Recent Actions workflow runs (read-only) |
 | `close-pull --repo owner/repo --number N` | Close a pull request |
 | `delete-branch --repo owner/repo --branch B` | Delete a branch |
+| `create-release --repo owner/repo --arguments-file F` | Create a release from `{"tag_name", "target_commitish"?, "name"?, "body"?, "draft"?, "prerelease"?, "generate_release_notes"?}` (only `tag_name` is required; present fields are passed through) |
+| `list-releases --repo owner/repo` | List releases, including drafts visible to the token |
+| `list-release-assets --repo owner/repo --release ID` | List a release's assets |
+
+Release **asset upload is not supported**: uploads go to `uploads.github.com`, which the Muse credential-surrogate substitution does not cover (a live probe on 2026-12-31 returned 401 "Requires authentication" while the same surrogate worked against `api.github.com`). Create draft releases with `create-release`, then upload assets with an authenticated tool such as `gh`.
 
 Exit codes: `0` success (result JSON on stdout, except `get-file`,
 which writes raw bytes), `1` operational failure, `2` usage error —

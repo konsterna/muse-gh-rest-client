@@ -22,6 +22,9 @@ module GhRest.Client
     createBranch,
     deleteBranch,
     closePull,
+    createRelease,
+    listReleases,
+    listReleaseAssets,
     ResolvedFile (..),
     pushFiles,
   )
@@ -40,6 +43,7 @@ import GhRest.Core
     ListState,
     PullDraft,
     RefSource (..),
+    ReleaseDraft,
     RequestSpec (..),
     TreeEntry (..),
     branchRefRequest,
@@ -50,12 +54,15 @@ import GhRest.Core
     createIssueRequest,
     createPullRequest,
     createRefRequest,
+    createReleaseRequest,
     createTreeRequest,
     decodeContentsResponse,
     deleteRefRequest,
     fileContentsRequest,
     listIssuesRequest,
     listPullsRequest,
+    listReleaseAssetsRequest,
+    listReleasesRequest,
     listRunsRequest,
     parseCommitTreeSha,
     parseCreatedSha,
@@ -136,6 +143,16 @@ listRuns send surrogate ref = runJson send surrogate (listRunsRequest ref)
 
 closePull :: HttpSend -> Text -> RepoRef -> Int -> IO (Either ClientError Value)
 closePull send surrogate ref number = runJson send surrogate (closePullRequest ref number)
+
+createRelease :: HttpSend -> Text -> RepoRef -> ReleaseDraft -> IO (Either ClientError Value)
+createRelease send surrogate ref draft = runJson send surrogate (createReleaseRequest ref draft)
+
+listReleases :: HttpSend -> Text -> RepoRef -> IO (Either ClientError Value)
+listReleases send surrogate ref = runJson send surrogate (listReleasesRequest ref)
+
+listReleaseAssets :: HttpSend -> Text -> RepoRef -> Int -> IO (Either ClientError Value)
+listReleaseAssets send surrogate ref releaseId =
+  runJson send surrogate (listReleaseAssetsRequest ref releaseId)
 
 deleteBranch :: HttpSend -> Text -> RepoRef -> Text -> IO (Either ClientError Value)
 deleteBranch send surrogate ref branch = do

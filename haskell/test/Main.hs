@@ -51,9 +51,12 @@ import GhRest.Client
     createBranch,
     createIssue,
     createPull,
+    createRelease,
     deleteBranch,
     getFileBytes,
     getRepo,
+    listReleaseAssets,
+    listReleases,
     listRuns,
     pushFiles,
     runJson,
@@ -64,6 +67,7 @@ import GhRest.Core
     Method (..),
     PullDraft (..),
     RefSource (..),
+    ReleaseDraft (..),
     RequestSpec (..),
     TreeEntry (..),
     apiBase,
@@ -74,12 +78,15 @@ import GhRest.Core
     createIssueRequest,
     createPullRequest,
     createRefRequest,
+    createReleaseRequest,
     createTreeRequest,
     decodeContentsResponse,
     deleteRefRequest,
     fileContentsRequest,
     listIssuesRequest,
     listPullsRequest,
+    listReleaseAssetsRequest,
+    listReleasesRequest,
     listRunsRequest,
     parseCommitTreeSha,
     parseCreatedNumber,
@@ -90,6 +97,7 @@ import GhRest.Core
     parseObjectSha,
     parsePullDraft,
     parseRefSource,
+    parseReleaseDraft,
     renderMethod,
     repoRequest,
     resolveRefRequest,
@@ -360,6 +368,88 @@ tests =
           Left err -> ("create-pull request", pure (Fail (show err)))
       )
       "create-pull request",
+    -- Release drafts and release requests
+    eq
+      "release draft parses full"
+      ( Right
+          ( ReleaseDraft
+              "v1.2.3"
+              (Just "main")
+              (Just "Release 1")
+              (Just "notes")
+              (Just True)
+              (Just False)
+              (Just False)
+          )
+      )
+      ( parseReleaseDraft
+          ( jsonValue
+              "{\"tag_name\":\"v1.2.3\",\"target_commitish\":\"main\",\"name\":\"Release 1\",\"body\":\"notes\",\"draft\":true,\"prerelease\":false,\"generate_release_notes\":false}"
+          )
+      ),
+    eq
+      "release draft parses minimal"
+      (Right (ReleaseDraft "v1" Nothing Nothing Nothing Nothing Nothing Nothing))
+      (parseReleaseDraft (jsonValue "{\"tag_name\":\"v1\"}")),
+    isLeft "release draft requires tag_name" (parseReleaseDraft (jsonValue "{\"name\":\"x\"}")),
+    isLeft "release draft rejects empty tag_name" (parseReleaseDraft (jsonValue "{\"tag_name\":\"\"}")),
+    isLeft "release draft rejects non-boolean draft" (parseReleaseDraft (jsonValue "{\"tag_name\":\"v1\",\"draft\":\"yes\"}")),
+    isLeft "release draft rejects non-string name" (parseReleaseDraft (jsonValue "{\"tag_name\":\"v1\",\"name\":3}")),
+    withRepo
+      ( \r -> case parseReleaseDraft (jsonValue "{\"tag_name\":\"v1.2.3\",\"draft\":true}") of
+          Right d ->
+            eq
+              "create-release request"
+              ( Post,
+                "https://api.github.com/repos/konsterna/kvadrat/releases",
+                Just (String "v1.2.3"),
+                Just (Bool True),
+                Nothing,
+                Nothing
+              )
+              ( let spec = createReleaseRequest r d
+                 in ( reqMethod spec,
+                      reqUrl spec,
+                      field "tag_name" (bodyJson spec),
+                      field "draft" (bodyJson spec),
+                      field "name" (bodyJson spec),
+                      field "prerelease" (bodyJson spec)
+                    )
+              )
+          Left err -> ("create-release request", pure (Fail (show err)))
+      )
+      "create-release request",
+    withRepo
+      ( \r ->
+          eq
+            "create-release request full body"
+            ( Just (String "main"),
+              Just (String "Release 1"),
+              Just (String "notes"),
+              Just (Bool True)
+            )
+            ( let spec =
+                    createReleaseRequest
+                      r
+                      ( ReleaseDraft
+                          "v1.2.3"
+                          (Just "main")
+                          (Just "Release 1")
+                          (Just "notes")
+                          (Just False)
+                          (Just True)
+                          (Just True)
+                      )
+               in ( field "target_commitish" (bodyJson spec),
+                    field "name" (bodyJson spec),
+                    field "body" (bodyJson spec),
+                    field "generate_release_notes" (bodyJson spec)
+                  )
+            )
+      )
+      "create-release request full body",
+    withRepo (eq "list-releases url" "https://api.github.com/repos/konsterna/kvadrat/releases?per_page=100" . reqUrl . listReleasesRequest) "list-releases url",
+    withRepo (\r -> eq "list-release-assets url" "https://api.github.com/repos/konsterna/kvadrat/releases/42/assets?per_page=100" (reqUrl (listReleaseAssetsRequest r 42))) "list-release-assets url",
     -- Refs and branches
     eq "ref source sha" (FromSha "0123456789abcdef0123456789abcdef01234567") (parseRefSource "0123456789abcdef0123456789abcdef01234567"),
     eq "ref source branch" (FromBranch "main") (parseRefSource "main"),
@@ -674,6 +764,52 @@ clientTests = do
             pure $ case result of
               Right value | field "total_count" value == Just (Number 0) -> Pass
               other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "createRelease returns the created release",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec10 <- newIORef []
+            let send10 = fakeTransport rec10 (const (201, "{\"id\":99,\"tag_name\":\"v1\",\"draft\":true}"))
+            result <-
+              createRelease
+                send10
+                "hsurr:test"
+                r
+                (ReleaseDraft "v1" Nothing Nothing Nothing (Just True) Nothing Nothing)
+            reqs <- readIORef rec10
+            pure $ case (result, reqs) of
+              (Right value, [one])
+                | field "id" value == Just (Number 99)
+                    && reqMethod one == Post
+                    && field "tag_name" (bodyJson one) == Just (String "v1") ->
+                    Pass
+              other -> Fail ("unexpected: " ++ show (void result, map reqUrl reqs) ++ show other)
+      ),
+      ( "listReleases returns the release array",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let send11 _ = pure (Right (200, "[{\"id\":1,\"tag_name\":\"v1\"}]"))
+            result <- listReleases send11 "hsurr:test" r
+            pure $ case result of
+              Right value | value == jsonValue "[{\"id\":1,\"tag_name\":\"v1\"}]" -> Pass
+              other -> Fail ("unexpected: " ++ show other)
+      ),
+      ( "listReleaseAssets addresses the release",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec12 <- newIORef []
+            let send12 = fakeTransport rec12 (const (200, "[{\"id\":7,\"name\":\"a.tar.gz\"}]"))
+            result <- listReleaseAssets send12 "hsurr:test" r 42
+            reqs <- readIORef rec12
+            pure $ case (result, reqs) of
+              (Right value, [one])
+                | value == jsonValue "[{\"id\":7,\"name\":\"a.tar.gz\"}]"
+                    && reqUrl one == "https://api.github.com/repos/konsterna/kvadrat/releases/42/assets?per_page=100" ->
+                    Pass
+              other -> Fail ("unexpected: " ++ show (void result, map reqUrl reqs) ++ show other)
       )
     ]
 
