@@ -52,7 +52,7 @@ not part of the published tree.
   `create-pull`, `create-branch`, `push-files` (one commit, manifest
   entries `{path, contentFile}` / `{path, delete: true}`, content
   files resolved relative to the manifest), `list-runs`,
-  `close-pull`, `delete-branch`.
+  `close-pull`, `update-pull`, `delete-branch`.
 
 ## Build notes
 
