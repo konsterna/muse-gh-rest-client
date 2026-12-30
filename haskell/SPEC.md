@@ -52,7 +52,11 @@ not part of the published tree.
   `create-pull`, `create-branch`, `push-files` (one commit, manifest
   entries `{path, contentFile}` / `{path, delete: true}`, content
   files resolved relative to the manifest), `list-runs`,
-  `close-pull`, `update-pull`, `delete-branch`.
+  `close-pull`, `update-pull`, `delete-branch`, `create-release`
+  (arguments-file JSON: `tag_name` required, `target_commitish` /
+  `name` / `body` / `draft` / `prerelease` /
+  `generate_release_notes` passed through when present),
+  `list-releases`, `list-release-assets`.
 
 ## Build notes
 
@@ -97,6 +101,38 @@ Reads (all through the built `bin/gh-rest-client`):
   base64).
 - Unregistered repo → `registry: repository is not in the registry`,
   exit 2, no network call. Unknown command → exit 2.
+
+## Release commands and the uploads.github.com probe (2026-12-31)
+
+`create-release`, `list-releases`, and `list-release-assets` were
+added for issues #19 and #16 (TDD: the new tests failed to build
+with GHC-61689 "not exported" errors before the implementation;
+the combined tree passes 108/108 tests and HLint reports no hints after).
+
+**Asset upload is deliberately not implemented.** A live probe was
+run before the design was settled: a throwaway harness using only
+the client's own credential/transport stack created a draft release
+on `konsterna/nephele` through `api.github.com` (draft id
+504117214, tag `connector-smoke-0.4.0`), then attempted a tiny
+asset upload against that release's `upload_url` on
+`uploads.github.com` with the same Bearer surrogate. The upload was
+rejected with **401 "Requires authentication"**: the Muse authd
+surrogate substitution covers `api.github.com` only, so the client
+cannot authenticate to the upload host, and no workaround that
+sends the surrogate elsewhere is acceptable. Release asset uploads
+therefore stay with an authenticated tool such as `gh` until the
+surrogate coverage changes; this is the remaining gap in issue
+#16, whose final acceptance criterion (one real release produced
+end-to-end through the client) can only be proven at the next
+release.
+
+Live smoke of the shipped commands on `konsterna/nephele`:
+`create-release` created draft id 504121201 (tag
+`connector-smoke-0.4.0-cli`, draft), `list-releases` showed both
+smoke drafts, `list-release-assets` on the probe draft returned
+`[]`, and an unregistered repository was refused with exit 2
+before any network call. Both drafts are left in place for the
+operator to delete.
 
 Write smoke on `konsterna/kvadrat` only, fully cleaned up:
 
