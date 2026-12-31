@@ -19,6 +19,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -44,8 +45,11 @@ import Test.QuickCheck
     (===),
   )
 
+import qualified Codec.Archive.Zip as Zip
+
 import GhRest.Client
-  ( HttpSend,
+  ( HttpDownload,
+    HttpSend,
     ResolvedFile (..),
     closePull,
     createBranch,
@@ -53,13 +57,16 @@ import GhRest.Client
     createPull,
     createRelease,
     deleteBranch,
+    downloadBytes,
     getFileBytes,
     getRepo,
+    jobLogs,
     listReleaseAssets,
     listReleases,
     listRuns,
     pushFiles,
     runJson,
+    runLogs,
     updatePull,
   )
 import GhRest.Core
@@ -86,11 +93,15 @@ import GhRest.Core
     decodeContentsResponse,
     deleteRefRequest,
     fileContentsRequest,
+    jobLogsRequest,
+    jobRequest,
     listIssuesRequest,
     listPullsRequest,
     listReleaseAssetsRequest,
     listReleasesRequest,
     listRunsRequest,
+    runJobsRequest,
+    runLogsRequest,
     parseCommitTreeSha,
     parseCreatedNumber,
     parseIssueDraft,
@@ -118,6 +129,22 @@ import GhRest.Credential
     parseSurrogateResponse,
   )
 import GhRest.Error (ClientError (..))
+import GhRest.Logs
+  ( JobStep (..),
+    JobSteps (..),
+    LogEntry (..),
+    LogPayload (..),
+    classifyPayload,
+    extractZipEntries,
+    failedSteps,
+    parseJob,
+    parseRunJobs,
+    parseStepEntryName,
+    renderEntries,
+    selectFailedEntries,
+    selectJobFailedEntries,
+    selectPrintableEntries,
+  )
 import GhRest.Registry
   ( Registry,
     RepoRef,
@@ -280,6 +307,63 @@ propRegistryRefusal = forAll genRepoRefText $ \raw ->
         Left (RegistryProblem _) -> property True
         Left _ -> property False
     _ -> property False
+
+-- ---------------------------------------------------------------------------
+-- Actions-log fixtures
+
+-- | Build a ZIP archive in memory (never via an external tool).
+fixtureZip :: [(FilePath, ByteString)] -> ByteString
+fixtureZip entries =
+  BL.toStrict (Zip.fromArchive (foldr add Zip.emptyArchive entries))
+  where
+    add (path, bytes) =
+      Zip.addEntryToArchive (Zip.toEntry path 0 (BL.fromStrict bytes))
+
+logsZipEntries :: [(FilePath, ByteString)]
+logsZipEntries =
+  [ ("0_Build.txt", "combined build"),
+    ("1_Lint.txt", "combined lint"),
+    ("Build/1_Set up job.txt", "build setup"),
+    ("Build/2_Run tests.txt", "build tests FAILED"),
+    ("Build/3_Deploy.txt", "deploy skipped"),
+    ("Build/system.txt", "build system"),
+    ("Lint/1_Set up job.txt", "lint setup"),
+    ("Lint/2_Run lint.txt", "lint timed out")
+  ]
+
+logsZipBytes :: ByteString
+logsZipBytes = fixtureZip logsZipEntries
+
+runJobsFixture :: Value
+runJobsFixture =
+  jsonValue
+    "{ \"total_count\": 2, \"jobs\": [ \
+    \  { \"id\": 11, \"run_id\": 99, \"name\": \"Build\", \"conclusion\": \"failure\", \"steps\": [ \
+    \      {\"number\": 1, \"name\": \"Set up job\", \"status\": \"completed\", \"conclusion\": \"success\", \"started_at\": \"2026-12-30T14:24:15Z\", \"completed_at\": \"2026-12-30T14:24:16Z\"}, \
+    \      {\"number\": 2, \"name\": \"Run tests\", \"status\": \"completed\", \"conclusion\": \"failure\", \"started_at\": \"2026-12-30T14:25:00Z\", \"completed_at\": \"2026-12-30T14:25:30Z\"}, \
+    \      {\"number\": 3, \"name\": \"Deploy\", \"status\": \"completed\", \"conclusion\": \"skipped\", \"started_at\": null, \"completed_at\": null} ] }, \
+    \  { \"id\": 12, \"run_id\": 99, \"name\": \"Lint\", \"conclusion\": \"success\", \"steps\": [ \
+    \      {\"number\": 1, \"name\": \"Set up job\", \"status\": \"completed\", \"conclusion\": \"success\", \"started_at\": \"2026-12-30T14:24:15Z\", \"completed_at\": \"2026-12-30T14:24:16Z\"}, \
+    \      {\"number\": 2, \"name\": \"Run lint\", \"status\": \"completed\", \"conclusion\": \"timed_out\", \"started_at\": \"2026-12-30T14:25:00Z\", \"completed_at\": \"2026-12-30T14:25:05Z\"} ] } ] }"
+
+jobFixture :: Value
+jobFixture =
+  jsonValue
+    "{ \"id\": 11, \"run_id\": 99, \"name\": \"Build\", \"conclusion\": \"failure\", \"steps\": [ \
+    \    {\"number\": 1, \"name\": \"Set up job\", \"status\": \"completed\", \"conclusion\": \"success\", \"started_at\": \"2026-12-30T14:24:15Z\", \"completed_at\": \"2026-12-30T14:24:16Z\"}, \
+    \    {\"number\": 2, \"name\": \"Run tests\", \"status\": \"completed\", \"conclusion\": \"failure\", \"started_at\": \"2026-12-30T14:25:00Z\", \"completed_at\": \"2026-12-30T14:25:30Z\"}, \
+    \    {\"number\": 3, \"name\": \"Deploy\", \"status\": \"completed\", \"conclusion\": \"skipped\", \"started_at\": null, \"completed_at\": null} ] }"
+
+extractedLogs :: Either ClientError [LogEntry]
+extractedLogs = extractZipEntries logsZipBytes
+
+isZipPayload :: LogPayload -> Bool
+isZipPayload payload = case payload of
+  ZipPayload _ -> True
+  TextPayload _ -> False
+
+entryNames :: Either ClientError [LogEntry] -> Either ClientError [Text]
+entryNames = fmap (map leName)
 
 -- ---------------------------------------------------------------------------
 -- Tests
@@ -644,6 +728,126 @@ tests =
       "version string matches the package version"
       ("gh-rest-client " ++ showVersion Paths_gh_rest_client.version)
       (versionString Paths_gh_rest_client.version),
+    -- Actions logs: endpoint requests
+    withRepo (\r -> eq "run-logs url" "https://api.github.com/repos/konsterna/kvadrat/actions/runs/99/logs" (reqUrl (runLogsRequest r 99))) "run-logs url",
+    withRepo (\r -> eq "job-logs url" "https://api.github.com/repos/konsterna/kvadrat/actions/jobs/55/logs" (reqUrl (jobLogsRequest r 55))) "job-logs url",
+    withRepo (\r -> eq "run-jobs url" "https://api.github.com/repos/konsterna/kvadrat/actions/runs/99/jobs?per_page=100" (reqUrl (runJobsRequest r 99))) "run-jobs url",
+    withRepo (\r -> eq "job url" "https://api.github.com/repos/konsterna/kvadrat/actions/jobs/55" (reqUrl (jobRequest r 55))) "job url",
+    -- Actions logs: ZIP extraction and payload classification
+    eq
+      "zip entries extract in order"
+      (Right (map (T.pack . fst) logsZipEntries))
+      (entryNames extractedLogs),
+    eq
+      "zip entry content round-trips"
+      (Right "build tests FAILED")
+      (fmap (\es -> case filter ((== "Build/2_Run tests.txt") . leName) es of (e : _) -> leContent e; [] -> "") extractedLogs),
+    isLeft "zip extraction rejects garbage" (extractZipEntries "this is not a zip"),
+    eq "payload classifies zip" (Right True) (fmap isZipPayload (classifyPayload logsZipBytes)),
+    eq "payload classifies text" (Right (TextPayload "plain log")) (classifyPayload "plain log"),
+    -- Actions logs: jobs parsing and failed-step selection
+    eq
+      "run jobs parse"
+      ( Right
+          [ JobSteps
+              "Build"
+              99
+              [ JobStep 1 "Set up job" (Just "success") (Just "2026-12-30T14:24:15Z") (Just "2026-12-30T14:24:16Z"),
+                JobStep 2 "Run tests" (Just "failure") (Just "2026-12-30T14:25:00Z") (Just "2026-12-30T14:25:30Z"),
+                JobStep 3 "Deploy" (Just "skipped") Nothing Nothing
+              ],
+            JobSteps
+              "Lint"
+              99
+              [ JobStep 1 "Set up job" (Just "success") (Just "2026-12-30T14:24:15Z") (Just "2026-12-30T14:24:16Z"),
+                JobStep 2 "Run lint" (Just "timed_out") (Just "2026-12-30T14:25:00Z") (Just "2026-12-30T14:25:05Z")
+              ]
+          ]
+      )
+      (parseRunJobs runJobsFixture),
+    eq
+      "single job parses"
+      ( Right
+          ( JobSteps
+              "Build"
+              99
+              [ JobStep 1 "Set up job" (Just "success") (Just "2026-12-30T14:24:15Z") (Just "2026-12-30T14:24:16Z"),
+                JobStep 2 "Run tests" (Just "failure") (Just "2026-12-30T14:25:00Z") (Just "2026-12-30T14:25:30Z"),
+                JobStep 3 "Deploy" (Just "skipped") Nothing Nothing
+              ]
+          )
+      )
+      (parseJob jobFixture),
+    isLeft "run jobs rejects non-object" (parseRunJobs (String "nope")),
+    eq
+      "failed steps collect failure and timed_out"
+      (Right [("Build", 2), ("Lint", 2)])
+      (fmap (concatMap failedSteps) (parseRunJobs runJobsFixture)),
+    eq "step entry name parses" (Just ("Build", 23)) (parseStepEntryName "Build/23_Verify the thing.txt"),
+    eq "step entry name rejects combined file" Nothing (parseStepEntryName "0_Build.txt"),
+    eq "step entry name rejects system file" Nothing (parseStepEntryName "Build/system.txt"),
+    eq "step entry name rejects non-numeric" Nothing (parseStepEntryName "Build/abc_x.txt"),
+    eq
+      "printable entries drop combined root files"
+      ( Right
+          [ "Build/1_Set up job.txt",
+            "Build/2_Run tests.txt",
+            "Build/3_Deploy.txt",
+            "Build/system.txt",
+            "Lint/1_Set up job.txt",
+            "Lint/2_Run lint.txt"
+          ]
+      )
+      (fmap (map leName . selectPrintableEntries) extractedLogs),
+    eq
+      "failed entries select failed steps only"
+      (Right ["Build/2_Run tests.txt", "Lint/2_Run lint.txt"])
+      ( do
+          jobs <- parseRunJobs runJobsFixture
+          map leName . selectFailedEntries jobs <$> extractedLogs
+      ),
+    eq
+      "job failed entries scope to one job"
+      (Right ["Build/2_Run tests.txt"])
+      ( do
+          job <- parseJob jobFixture
+          map leName . selectJobFailedEntries job <$> extractedLogs
+      ),
+    eq
+      "render entries frames each file"
+      "===== Build/2_Run tests.txt =====\nbuild tests FAILED\n"
+      (renderEntries [LogEntry "Build/2_Run tests.txt" "build tests FAILED"]),
+    eq
+      "printable entries keep everything in a degraded archive"
+      ["0_Build.txt", "Build/system.txt"]
+      ( map
+          leName
+          ( selectPrintableEntries
+              [ LogEntry "0_Build.txt" "combined build",
+                LogEntry "Build/system.txt" "build system"
+              ]
+          )
+      ),
+    eq
+      "failed entries slice the combined file by step timestamps"
+      ( Right
+          [ LogEntry
+              "Build/2_Run tests.txt"
+              "2026-12-30T14:25:10.0000000Z test line one\ncontinuation line\n2026-12-30T14:25:20.0000000Z test FAILED here\n"
+          ]
+      )
+      ( do
+          jobs <- parseRunJobs runJobsFixture
+          pure
+            ( selectFailedEntries
+                jobs
+                [ LogEntry
+                    "0_Build.txt"
+                    "2026-12-30T14:24:50.0000000Z setup line\n2026-12-30T14:25:10.0000000Z test line one\ncontinuation line\n2026-12-30T14:25:20.0000000Z test FAILED here\n2026-12-30T14:26:00.0000000Z deploy line\n",
+                  LogEntry "Build/system.txt" "build system"
+                ]
+            )
+      ),
     -- QuickCheck properties for the pure core
     prop "property: repoRef parse/render round-trip" propRepoRefRoundTrip,
     prop "property: base64 encode/decode round-trip" propBase64RoundTrip,
@@ -870,8 +1074,135 @@ clientTests = do
                     && reqUrl one == "https://api.github.com/repos/konsterna/kvadrat/releases/42/assets?per_page=100" ->
                     Pass
               other -> Fail ("unexpected: " ++ show (void result, map reqUrl reqs) ++ show other)
+      ),
+      ( "downloadBytes follows one redirect and drops auth",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec6 <- newIORef []
+            let dl = fakeDownload rec6 (logsDownloadResponder logsZipBytes)
+            result <- downloadBytes dl "hsurr:test" (runLogsRequest r 99)
+            reqs <- readIORef rec6
+            pure $ case (result, reqs) of
+              (Right bytes, [firstReq, secondReq])
+                | bytes /= logsZipBytes -> Fail "payload bytes differ"
+                | lookup "Authorization" (reqHeaders firstReq) /= Just ("Bearer " <> "hsurr:test") ->
+                    Fail ("first request auth header: " ++ show (reqHeaders firstReq))
+                | isJust (lookup "Authorization" (reqHeaders secondReq)) ->
+                    Fail ("second request carried auth: " ++ show (reqHeaders secondReq))
+                | otherwise -> Pass
+              other -> Fail ("unexpected shape: " ++ show (fmap BS.length result, length reqs) ++ " / " ++ show (void other))
+      ),
+      ( "downloadBytes refuses redirect loops",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let looping _ = pure (Right (302, [("Location", "https://signed.example/loop")], ""))
+            result <- downloadBytes looping "hsurr:test" (runLogsRequest r 99)
+            pure $ case result of
+              Left (TransportProblem _) -> Pass
+              other -> Fail ("expected TransportProblem, got " ++ show (fmap BS.length other))
+      ),
+      ( "downloadBytes surfaces HTTP error",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            let missing _ = pure (Right (404, [], "{\"message\":\"Not Found\"}"))
+            result <- downloadBytes missing "hsurr:test" (runLogsRequest r 99)
+            pure $ case result of
+              Left (HttpProblem 404 _) -> Pass
+              other -> Fail ("expected HttpProblem 404, got " ++ show (fmap BS.length other))
+      ),
+      ( "runLogs plain prints step files without combined files",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec7 <- newIORef []
+            let dl = fakeDownload rec7 (logsDownloadResponder logsZipBytes)
+                noSend _ = pure (Left (TransportProblem "runLogs plain must not call the JSON transport"))
+            result <- runLogs dl noSend "hsurr:test" r 99 False
+            pure $ case result of
+              Right out
+                | "build setup" `BS.isInfixOf` out
+                    && "build system" `BS.isInfixOf` out
+                    && not ("combined build" `BS.isInfixOf` out) ->
+                    Pass
+              other -> Fail ("unexpected: " ++ show (fmap (BS.take 120) other))
+      ),
+      ( "runLogs failed-only prints failed steps only",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec8 <- newIORef []
+            let dl = fakeDownload rec8 (logsDownloadResponder logsZipBytes)
+                jobsSend spec
+                  | "/actions/runs/99/jobs" `T.isInfixOf` reqUrl spec =
+                      pure (Right (200, BL.toStrict (encode runJobsFixture)))
+                  | otherwise = pure (Right (404, "{}"))
+            result <- runLogs dl jobsSend "hsurr:test" r 99 True
+            pure $ case result of
+              Right out
+                | "build tests FAILED" `BS.isInfixOf` out
+                    && "lint timed out" `BS.isInfixOf` out
+                    && not ("build setup" `BS.isInfixOf` out)
+                    && not ("combined build" `BS.isInfixOf` out) ->
+                    Pass
+              other -> Fail ("unexpected: " ++ show (fmap (BS.take 120) other))
+      ),
+      ( "jobLogs plain returns text payload unchanged",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            rec9 <- newIORef []
+            let dl = fakeDownload rec9 (logsDownloadResponder "plain log text")
+                noSend _ = pure (Left (TransportProblem "jobLogs plain must not call the JSON transport"))
+            result <- jobLogs dl noSend "hsurr:test" r 55 False
+            pure $ case result of
+              Right out | out == "plain log text" -> Pass
+              other -> Fail ("unexpected: " ++ show (fmap (BS.take 120) other))
+      ),
+      ( "jobLogs failed-only scopes the run zip to the job",
+        case kvadrat of
+          Left err -> pure (Fail (show err))
+          Right r -> do
+            recA <- newIORef []
+            let dl = fakeDownload recA (logsDownloadResponder logsZipBytes)
+                jobSend spec
+                  | "/actions/jobs/55" `T.isInfixOf` reqUrl spec =
+                      pure (Right (200, BL.toStrict (encode jobFixture)))
+                  | otherwise = pure (Right (404, "{}"))
+            result <- jobLogs dl jobSend "hsurr:test" r 55 True
+            pure $ case result of
+              Right out
+                | "build tests FAILED" `BS.isInfixOf` out
+                    && not ("lint timed out" `BS.isInfixOf` out)
+                    && not ("build setup" `BS.isInfixOf` out) ->
+                    Pass
+              other -> Fail ("unexpected: " ++ show (fmap (BS.take 120) other))
       )
     ]
+
+-- | A scripted 'HttpDownload': records every request, answers from
+-- the given responder.
+fakeDownload ::
+  IORef [RequestSpec] ->
+  (RequestSpec -> (Int, [(ByteString, ByteString)], ByteString)) ->
+  HttpDownload
+fakeDownload record respond spec = do
+  modifyIORef' record (++ [spec])
+  pure (Right (respond spec))
+
+-- | Responder for the logs downloads: the API URL answers a
+-- redirect to a signed URL, which serves the payload with no auth.
+logsDownloadResponder ::
+  ByteString ->
+  RequestSpec ->
+  (Int, [(ByteString, ByteString)], ByteString)
+logsDownloadResponder payload spec
+  | "https://signed.example/" `T.isPrefixOf` reqUrl spec = (200, [], payload)
+  | "/logs" `T.isSuffixOf` reqUrl spec =
+      (302, [("Location", "https://signed.example/download?sig=abc")], "")
+  | otherwise = (404, [], "{}")
 
 -- ---------------------------------------------------------------------------
 

@@ -12,6 +12,8 @@
 -- > gh-rest-client create-branch --repo owner/repo --branch NAME --from REF-OR-SHA
 -- > gh-rest-client push-files --repo owner/repo --branch NAME --message MSG --manifest manifest.json
 -- > gh-rest-client list-runs --repo owner/repo
+-- > gh-rest-client run-logs --repo owner/repo --run ID [--failed-only]
+-- > gh-rest-client job-logs --repo owner/repo --job ID [--failed-only]
 -- > gh-rest-client close-pull --repo owner/repo --number N
 -- > gh-rest-client update-pull --repo owner/repo --number N --arguments-file pull-update.json
 -- > gh-rest-client delete-branch --repo owner/repo --branch NAME
@@ -41,7 +43,8 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO (hPutStrLn, stderr)
 
 import GhRest.Client
-  ( HttpSend,
+  ( HttpDownload,
+    HttpSend,
     ResolvedFile (..),
     closePull,
     createBranch,
@@ -51,6 +54,7 @@ import GhRest.Client
     deleteBranch,
     getFileBytes,
     getRepo,
+    jobLogs,
     listIssues,
     listPulls,
     listReleaseAssets,
@@ -58,6 +62,7 @@ import GhRest.Client
     listRuns,
     pushFiles,
     updatePull,
+    runLogs,
   )
 import GhRest.Core
   ( ListState (..),
@@ -80,7 +85,7 @@ import GhRest.Registry
     mkRepoRef,
     parseRegistry,
   )
-import GhRest.Transport (newHttpSend)
+import GhRest.Transport (newHttpDownload, newHttpSend)
 import GhRest.Version (versionString)
 import qualified Paths_gh_rest_client
 
@@ -97,6 +102,8 @@ data Command
   | CreateBranchCmd RepoRef Text Text
   | PushFilesCmd RepoRef Text Text FilePath
   | ListRunsCmd RepoRef
+  | RunLogsCmd RepoRef Int Bool
+  | JobLogsCmd RepoRef Int Bool
   | ClosePullCmd RepoRef Int
   | UpdatePullCmd RepoRef Int FilePath
   | DeleteBranchCmd RepoRef Text
@@ -124,6 +131,13 @@ flagValue args name = case lookup name args of
 optionalFlag :: Args -> String -> Maybe String
 optionalFlag args name = lookup name args
 
+intArg :: Args -> String -> Either String Int
+intArg args name = do
+  raw <- flagValue args name
+  case reads raw of
+    [(n, "")] -> Right n
+    _ -> Left ("argument " ++ name ++ ": invalid integer value: '" ++ raw ++ "'")
+
 repoArg :: Args -> Either String RepoRef
 repoArg args = do
   raw <- flagValue args "--repo"
@@ -142,7 +156,8 @@ parseCommand :: [String] -> Either String Command
 parseCommand args = case args of
   [] -> Left "the following arguments are required: command"
   (name : rest) -> do
-    flags <- parseFlags rest
+    let failedOnly = "--failed-only" `elem` rest
+    flags <- parseFlags (filter (/= "--failed-only") rest)
     case name of
       "repo" -> RepoCmd <$> repoArg flags
       "get-file" ->
@@ -166,11 +181,9 @@ parseCommand args = case args of
           <*> (T.pack <$> flagValue flags "--message")
           <*> flagValue flags "--manifest"
       "list-runs" -> ListRunsCmd <$> repoArg flags
-      "close-pull" -> do
-        raw <- flagValue flags "--number"
-        case reads raw of
-          [(n, "")] -> ClosePullCmd <$> repoArg flags <*> pure n
-          _ -> Left ("argument --number: invalid integer value: '" ++ raw ++ "'")
+      "run-logs" -> RunLogsCmd <$> repoArg flags <*> intArg flags "--run" <*> pure failedOnly
+      "job-logs" -> JobLogsCmd <$> repoArg flags <*> intArg flags "--job" <*> pure failedOnly
+      "close-pull" -> ClosePullCmd <$> repoArg flags <*> intArg flags "--number"
       "update-pull" -> do
         raw <- flagValue flags "--number"
         case reads raw of
@@ -195,8 +208,8 @@ parseCommand args = case args of
               ++ other
               ++ "' (choose from 'repo', 'get-file', 'list-issues', 'create-issue', \
                  \'list-pulls', 'create-pull', 'create-branch', 'push-files', \
-                 \'list-runs', 'close-pull', 'update-pull', 'delete-branch', \
-                 \'create-release', 'list-releases', 'list-release-assets')"
+                 \'list-runs', 'run-logs', 'job-logs', 'close-pull', 'update-pull', \
+                 \'delete-branch', 'create-release', 'list-releases', 'list-release-assets')"
           )
 
 commandRepo :: Command -> RepoRef
@@ -210,6 +223,8 @@ commandRepo cmd = case cmd of
   CreateBranchCmd ref _ _ -> ref
   PushFilesCmd ref _ _ _ -> ref
   ListRunsCmd ref -> ref
+  RunLogsCmd ref _ _ -> ref
+  JobLogsCmd ref _ _ -> ref
   ClosePullCmd ref _ -> ref
   UpdatePullCmd ref _ _ -> ref
   DeleteBranchCmd ref _ -> ref
@@ -268,8 +283,8 @@ exitCodeFor err = case err of
   RegistryProblem _ -> ExitFailure 2
   _ -> ExitFailure 1
 
-runCommand :: HttpSend -> Text -> Command -> IO ()
-runCommand send surrogate cmd = case cmd of
+runCommand :: HttpSend -> HttpDownload -> Text -> Command -> IO ()
+runCommand send download surrogate cmd = case cmd of
   RepoCmd ref -> getRepo send surrogate ref >>= finish
   GetFileCmd ref path maybeRef -> do
     result <- getFileBytes send surrogate ref path maybeRef
@@ -297,6 +312,10 @@ runCommand send surrogate cmd = case cmd of
       Right (files, deletes) ->
         pushFiles send surrogate ref branch message files deletes >>= finish
   ListRunsCmd ref -> listRuns send surrogate ref >>= finish
+  RunLogsCmd ref runId failedOnly ->
+    runLogs download send surrogate ref runId failedOnly >>= finishBytes
+  JobLogsCmd ref jobId failedOnly ->
+    jobLogs download send surrogate ref jobId failedOnly >>= finishBytes
   ClosePullCmd ref number -> closePull send surrogate ref number >>= finish
   UpdatePullCmd ref number file -> do
     parsed <- readJsonFile file
@@ -316,6 +335,9 @@ runCommand send surrogate cmd = case cmd of
     finish result = case result of
       Left err -> failWith err
       Right value -> printJson value
+    finishBytes result = case result of
+      Left err -> failWith err
+      Right bytes -> BS.putStr bytes
 
 -- | Read the manifest and the local files it names. Content files
 -- are resolved relative to the manifest's directory.
@@ -366,4 +388,5 @@ dispatch args = case parseCommand args of
               Left err -> failWith err
               Right surrogate -> do
                 send <- newHttpSend
-                runCommand send surrogate cmd
+                download <- newHttpDownload
+                runCommand send download surrogate cmd

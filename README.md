@@ -118,6 +118,8 @@ the write path.
 | `create-branch --repo owner/repo --branch B --from REF-or-SHA` | Create a branch |
 | `push-files --repo owner/repo --branch B --message M --manifest F` | Push many files as **one commit** via the Git Data API |
 | `list-runs --repo owner/repo` | Recent Actions workflow runs (read-only) |
+| `run-logs --repo owner/repo --run ID [--failed-only]` | Print a run's logs (log text to stdout; `--failed-only` keeps only the failed steps) |
+| `job-logs --repo owner/repo --job ID [--failed-only]` | Print one job's logs (log text to stdout; `--failed-only` keeps only that job's failed steps) |
 | `close-pull --repo owner/repo --number N` | Close a pull request |
 | `delete-branch --repo owner/repo --branch B` | Delete a branch |
 | `update-pull --repo owner/repo --number N --arguments-file F` | Update a PR from `{"title"?, "body"?, "state"?, "base"?}` (at least one field) |
@@ -128,7 +130,8 @@ the write path.
 Release **asset upload is not supported**: uploads go to `uploads.github.com`, which the Muse credential-surrogate substitution does not cover (a live probe on 2026-12-31 returned 401 "Requires authentication" while the same surrogate worked against `api.github.com`). Create draft releases with `create-release`, then upload assets with an authenticated tool such as `gh`.
 
 Exit codes: `0` success (result JSON on stdout, except `get-file`,
-which writes raw bytes), `1` operational failure, `2` usage error —
+which writes raw bytes, and `run-logs`/`job-logs`, which write log
+text), `1` operational failure, `2` usage error —
 including a registry refusal, which happens **before** any network
 call when a repository is not registered or its token is not
 verified.
