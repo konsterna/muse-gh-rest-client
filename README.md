@@ -1,5 +1,7 @@
 # muse-gh-rest-client
 
+[![CI](https://github.com/konsterna/muse-gh-rest-client/actions/workflows/ci.yml/badge.svg)](https://github.com/konsterna/muse-gh-rest-client/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/konsterna/muse-gh-rest-client)](https://github.com/konsterna/muse-gh-rest-client/releases)
+
 A small Haskell CLI that talks to the GitHub REST API
 (`api.github.com`) with **one fine-grained personal access token per
 repository**, stored in the Secure Vault of
@@ -118,20 +120,11 @@ the write path.
 | `create-branch --repo owner/repo --branch B --from REF-or-SHA` | Create a branch |
 | `push-files --repo owner/repo --branch B --message M --manifest F` | Push many files as **one commit** via the Git Data API |
 | `list-runs --repo owner/repo` | Recent Actions workflow runs (read-only) |
-| `run-logs --repo owner/repo --run ID [--failed-only]` | Print a run's logs (log text to stdout; `--failed-only` keeps only the failed steps) |
-| `job-logs --repo owner/repo --job ID [--failed-only]` | Print one job's logs (log text to stdout; `--failed-only` keeps only that job's failed steps) |
 | `close-pull --repo owner/repo --number N` | Close a pull request |
 | `delete-branch --repo owner/repo --branch B` | Delete a branch |
-| `update-pull --repo owner/repo --number N --arguments-file F` | Update a PR from `{"title"?, "body"?, "state"?, "base"?}` (at least one field) |
-| `create-release --repo owner/repo --arguments-file F` | Create a release from `{"tag_name", "target_commitish"?, "name"?, "body"?, "draft"?, "prerelease"?, "generate_release_notes"?}` (only `tag_name` is required; present fields are passed through) |
-| `list-releases --repo owner/repo` | List releases, including drafts visible to the token |
-| `list-release-assets --repo owner/repo --release ID` | List a release's assets |
-
-Release **asset upload is not supported**: uploads go to `uploads.github.com`, which the Muse credential-surrogate substitution does not cover (a live probe on 2026-12-31 returned 401 "Requires authentication" while the same surrogate worked against `api.github.com`). Create draft releases with `create-release`, then upload assets with an authenticated tool such as `gh`.
 
 Exit codes: `0` success (result JSON on stdout, except `get-file`,
-which writes raw bytes, and `run-logs`/`job-logs`, which write log
-text), `1` operational failure, `2` usage error —
+which writes raw bytes), `1` operational failure, `2` usage error —
 including a registry refusal, which happens **before** any network
 call when a repository is not registered or its token is not
 verified.
